@@ -1,0 +1,25 @@
+name: wxbridge
+
+services:
+  wxbridge:
+    build: .
+    image: wxbridge:local
+    container_name: wxbridge
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      CODEXBRIDGE_STATE_DIR: /data/.codexbridge
+      OBSIDIAN_VAULT_PATH: /vault
+      OBSIDIAN_MEMOS_DIR: ${OBSIDIAN_MEMOS_DIR:-Memos}
+      OBSIDIAN_MEMOS_ATTACHMENTS_DIR: ${OBSIDIAN_MEMOS_ATTACHMENTS_DIR:-Memos/_attachments}
+    volumes:
+      - "${OBSIDIAN_VAULT_HOST_PATH:-/Users/mac/Documents/Obsidian_hub}:/vault"
+      - "${CODEXBRIDGE_STATE_HOST_PATH:-/Users/mac/.codexbridge}:/data/.codexbridge"
+      - "${CODEX_AUTH_HOST_PATH:-/Users/mac/.codex}:/home/node/.codex"
+    healthcheck:
+      test: ["CMD-SHELL", "test $$(find /data/.codexbridge/weixin/accounts -maxdepth 1 -type f -name '*.json' ! -name '*.context-tokens.json' ! -name '*.sync.json' | wc -l) -gt 0"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
