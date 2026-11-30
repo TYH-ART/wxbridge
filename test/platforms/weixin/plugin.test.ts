@@ -80,12 +80,14 @@ test('WeixinPlatformPlugin normalizes inbound DM text and persists context token
     item_list: [{
       type: 1,
       text_item: { text: 'hello from wechat' },
+      ref_msg: { title: 'quote preview', message_item: { type: 1, msg_id: 'source-1', text_item: { text: 'quoted text' } } },
     }],
   });
 
   assert.equal(event?.platform, 'weixin');
   assert.equal(event?.externalScopeId, 'wxid_sender');
   assert.equal(event?.text, 'hello from wechat');
+  assert.deepEqual(event?.reference, { messageId: 'source-1', text: 'quoted text', title: 'quote preview', video: false });
   assert.equal(accountStore.getContextToken('bot-account', 'wxid_sender'), 'ctx-1');
 });
 

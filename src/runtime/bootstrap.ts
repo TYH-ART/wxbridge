@@ -26,6 +26,7 @@ import { CodexGoalManager } from '../providers/codex/goal_state.js';
 import type { CodexNativeApiSideTaskRouter } from '../providers/codex/native_api_side_task_router.js';
 import type { ProviderProfile } from '../types/provider.js';
 import type { ObsidianMemoSinkLike } from '../services/obsidian_memo_sink.js';
+import type { ObsidianMediaWorkflow } from '../services/obsidian_media_workflow.js';
 
 interface RuntimeRepositories {
   providerProfiles?: any;
@@ -39,6 +40,8 @@ interface RuntimeRepositories {
   assistantRecords?: any;
   missionControl?: MissionRepository | null;
 }
+
+import type { WxBridgeChat } from '../services/wxbridge_chat.js';
 
 interface CreateCodexBridgeRuntimeOptions {
   platformPlugins?: any[];
@@ -57,6 +60,8 @@ interface CreateCodexBridgeRuntimeOptions {
   codexNativeSideTaskRouter?: CodexNativeApiSideTaskRouter | null;
   weiboHotSearch?: any;
   obsidianMemoSink?: ObsidianMemoSinkLike | null;
+  obsidianMediaWorkflow?: Pick<ObsidianMediaWorkflow, 'accept'> | null;
+  wxBridgeChat?: Pick<WxBridgeChat, 'handle'> | null;
 }
 
 export function createCodexBridgeRuntime({
@@ -76,6 +81,8 @@ export function createCodexBridgeRuntime({
   codexNativeSideTaskRouter = null,
   weiboHotSearch = null,
   obsidianMemoSink = null,
+  obsidianMediaWorkflow = null,
+  wxBridgeChat = null,
 }: CreateCodexBridgeRuntimeOptions = {}) {
   const registry = new PluginRegistry({
     locale,
@@ -165,6 +172,8 @@ export function createCodexBridgeRuntime({
     codexNativeSideTaskRouter,
     weiboHotSearch: weiboHotSearch ?? new WeiboHotSearchService(),
     obsidianMemoSink,
+    obsidianMediaWorkflow,
+    wxBridgeChat,
     locale,
   });
 

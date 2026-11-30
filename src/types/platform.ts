@@ -14,6 +14,7 @@ export interface InboundAttachment {
 export interface InboundTextEvent extends PlatformScopeRef {
   text: string;
   attachments?: InboundAttachment[];
+  reference?: { messageId: string | null; text: string; title: string; video?: boolean };
   cwd?: string | null;
   locale?: string | null;
   metadata?: Record<string, unknown>;

@@ -53,3 +53,7 @@ reference/
 *.webm
 *.wav
 *.mp3
+
+# Local bind mounts for media and private AI data.
+/视频归档/
+/AI数据/

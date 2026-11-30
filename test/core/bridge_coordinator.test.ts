@@ -9154,7 +9154,8 @@ test('/agent list, show, result, stop, and retry prefer Mission Control runtime 
     });
     assert.ok(job);
     const session = runtime.services.bridgeSessions.getSessionById(job.bridgeSessionId);
-    const missionUpdatedAt = Date.now();
+    // The completed snapshot represents a later revision, even on a millisecond clock.
+    const missionUpdatedAt = runtime.services.agentJobs.ensureMissionRecord(job.id).updatedAt + 1;
     const attemptId = `${job.id}-mission-attempt-1`;
     const runtimeArtifactPath = path.join(os.tmpdir(), `${job.id}-mission-runtime-report.md`);
     fs.writeFileSync(runtimeArtifactPath, '# Mission Control report\n');

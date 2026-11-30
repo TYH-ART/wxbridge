@@ -1,5 +1,11 @@
 dist
 .git
 .env
+.env.*
+.codexbridge
+node_modules
 test
 *.log
+
+视频归档
+AI数据

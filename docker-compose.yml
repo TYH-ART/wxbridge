@@ -10,10 +10,18 @@ services:
       - .env
     environment:
       CODEXBRIDGE_STATE_DIR: /data/.codexbridge
+      WXBRIDGE_VIDEO_DIR: /wxbridge-videos
+      WXBRIDGE_AI_DIR: /wxbridge-ai
+      WXBRIDGE_DOWNLOAD_BIND: 0.0.0.0
+      WXBRIDGE_DOWNLOAD_BASE_URL: ${WXBRIDGE_DOWNLOAD_BASE_URL:-http://localhost:17863}
       OBSIDIAN_VAULT_PATH: /vault
       OBSIDIAN_MEMOS_DIR: ${OBSIDIAN_MEMOS_DIR:-Memos}
       OBSIDIAN_MEMOS_ATTACHMENTS_DIR: ${OBSIDIAN_MEMOS_ATTACHMENTS_DIR:-Memos/_attachments}
+    ports:
+      - "${WXBRIDGE_DOWNLOAD_HOST_IP:-127.0.0.1}:17863:17863"
     volumes:
+      - "${WXBRIDGE_VIDEO_HOST_PATH:-./视频归档}:/wxbridge-videos"
+      - "${WXBRIDGE_AI_HOST_PATH:-./AI数据}:/wxbridge-ai"
       - "${OBSIDIAN_VAULT_HOST_PATH:-/Users/mac/Documents/Obsidian_hub}:/vault"
       - "${CODEXBRIDGE_STATE_HOST_PATH:-/Users/mac/.codexbridge}:/data/.codexbridge"
       - "${CODEX_AUTH_HOST_PATH:-/Users/mac/.codex}:/home/node/.codex"

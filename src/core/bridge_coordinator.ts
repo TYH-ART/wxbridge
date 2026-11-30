@@ -84,6 +84,9 @@ import type {
 } from '../types/core.js';
 import type { InboundAttachment, InboundTextEvent } from '../types/platform.js';
 import type { ObsidianMemoSinkLike, ObsidianMemoType } from '../services/obsidian_memo_sink.js';
+import { shouldHandleMediaMessage, type ObsidianMediaWorkflow } from '../services/obsidian_media_workflow.js';
+import type { WxBridgeChat } from '../services/wxbridge_chat.js';
+import { readWechatQuoteIntent } from '../services/wxbridge_quote_intent.js';
 import type {
   ProviderAppInfo,
   OutputArtifact,
@@ -916,6 +919,8 @@ export class BridgeCoordinator {
   restartBridge: any;
   weiboHotSearch: WeiboHotSearchServiceLike | null;
   obsidianMemoSink: ObsidianMemoSinkLike | null;
+  obsidianMediaWorkflow: Pick<ObsidianMediaWorkflow, 'accept'> | null;
+  wxBridgeChat: Pick<WxBridgeChat, 'handle'> | null;
 
   codexAuthManager: CodexAuthManagerLike | null;
   codexInstructionsManager: CodexInstructionsManagerLike;
@@ -960,6 +965,8 @@ export class BridgeCoordinator {
     codexNativeSideTaskRouter = null,
     weiboHotSearch = null,
     obsidianMemoSink = null,
+    obsidianMediaWorkflow = null,
+    wxBridgeChat = null,
     now = () => Date.now(),
     locale = null,
   }) {
@@ -976,6 +983,8 @@ export class BridgeCoordinator {
     this.restartBridge = restartBridge;
     this.weiboHotSearch = weiboHotSearch;
     this.obsidianMemoSink = obsidianMemoSink;
+    this.obsidianMediaWorkflow = obsidianMediaWorkflow;
+    this.wxBridgeChat = wxBridgeChat;
     this.codexAuthManager = codexAuthManager;
     this.codexInstructionsManager = codexInstructionsManager ?? new CodexInstructionsManager();
     this.codexExperimentalFeaturesManager = codexExperimentalFeaturesManager ?? new CodexExperimentalFeaturesManager();
@@ -1052,8 +1061,7 @@ export class BridgeCoordinator {
   }
 
   async handleInboundEventWithLocale(event, options = {}) {
-    // In Obsidian-only deployments every inbound WeChat event is a memo. This
-    // intentionally bypasses the legacy Codex conversation/command router.
+    // Obsidian mode uses its own entry point and a text-only chat provider.
     if (this.obsidianMemoSink) {
       return this.handleDirectObsidianMemo(event);
     }
@@ -2227,7 +2235,7 @@ export class BridgeCoordinator {
     if (!this.obsidianMemoSink.isAllowedSender(senderId)) {
       return messageResponse(['当前微信账号没有写入 Obsidian 的权限。请将发送者 ID 加入 OBSIDIAN_MEMO_ALLOWED_SENDERS，或临时启用 OBSIDIAN_MEMO_DISCOVERY=true。'], this.buildScopedSessionMeta(event));
     }
-    const content = String(event.text ?? '').trim();
+    let content = String(event.text ?? '').trim();
     if (!content && (!event.attachments || event.attachments.length === 0)) {
       return messageResponse(['空消息未写入；请发送文字或附件。'], this.buildScopedSessionMeta(event));
     }
@@ -2242,23 +2250,65 @@ export class BridgeCoordinator {
       durationSeconds: item.durationSeconds,
     })) ?? [];
     const attachments = [...stagedAttachments, ...normalizeInboundAttachments(event.attachments)];
+    let onDemand = false;
     try {
-      const result = await this.obsidianMemoSink.write({
-        content: content || '微信附件',
-        senderId,
-        messageId: resolveWeixinMessageId(event),
-        pinned: false,
-        type: 'note',
-        attachments,
-      });
+      let mediaReply: string | null = null;
+      if (event.platform === 'weixin' && senderId) {
+        const messageId = resolveWeixinMessageId(event);
+        const reply = (text: string) => messageResponse([text], this.buildScopedSessionMeta(event));
+        const manual = /^\/?按需下载(?:\s+(\d+))?$/u.exec(content);
+        if (manual && event.reference?.messageId && !attachments.length) {
+          const index = Number(manual[1] ?? 1);
+          if (!Number.isSafeInteger(index) || index < 1) return reply('附件编号从 1 开始。');
+          return reply(await this.obsidianMemoSink.markOnDemand?.(event.reference.messageId, JSON.stringify([event.externalScopeId, senderId]), index) ?? '附件存储未启用。');
+        }
+        if (manual && attachments.length) {
+          onDemand = true;
+          content = '微信附件';
+        }
+        const refersToQuote = /这\s*(?:句|段|条)\s*(?:话|文字|消息|内容)?/u.test(content);
+        const quoteIntent = event.reference || refersToQuote ? readWechatQuoteIntent(content) : null;
+        if (quoteIntent === 'save') {
+          if (!event.reference?.text) {
+            return reply('我没收到被引用的原文。请长按那句话选「引用」再发「存进 Obsidian」，或退出聊天后直接发原文。');
+          }
+          // Save the quote literally, even when the quote itself contains a share link.
+          content = event.reference.text;
+        } else {
+          if (event.reference && (quoteIntent === 'transcribe' || quoteIntent === 'retranscribe')) {
+            if (!this.obsidianMediaWorkflow) return reply('视频转写暂未启用。');
+            mediaReply = await this.obsidianMediaWorkflow.accept({
+              content, attachments, senderId, scopeId: event.externalScopeId, messageId,
+              reference: event.reference, forceTranscription: quoteIntent === 'retranscribe',
+            });
+            return reply(mediaReply ?? '找不到引用的视频。请引用原分享消息，或发「转写」和视频链接。');
+          }
+          if (!onDemand && shouldHandleMediaMessage(content, attachments)) {
+            mediaReply = await this.obsidianMediaWorkflow?.accept({
+              content, attachments, senderId, scopeId: event.externalScopeId, messageId,
+            }) ?? null;
+          }
+          if (!mediaReply && attachments.length === 0 && content) {
+            const chatReply = await this.wxBridgeChat?.handle(JSON.stringify([event.externalScopeId, senderId]), content, messageId);
+            if (chatReply) return reply(chatReply);
+          }
+        }
+      }
+      if (!mediaReply) {
+        await this.obsidianMemoSink.write({
+          content: content || '微信附件',
+          senderId,
+          messageId: resolveWeixinMessageId(event),
+          pinned: false,
+          type: 'note',
+          scopeId: event.externalScopeId, onDemand, attachments,
+        });
+      }
       if (activeUploads.session && activeUploads.state) {
         await this.removeUploadBatchFiles(activeUploads.session, activeUploads.state).catch(() => {});
         this.setUploadsStateForSession(activeUploads.session.id, null);
       }
-      if (result.duplicate) {
-        return messageResponse(['✅ 已保存'], this.buildScopedSessionMeta(event));
-      }
-      return messageResponse(['✅ 已保存'], this.buildScopedSessionMeta(event));
+      return messageResponse([mediaReply || '✅ 已保存'], this.buildScopedSessionMeta(event));
     } catch (error) {
       return messageResponse([`保存 Obsidian Memo 失败：${error instanceof Error ? error.message : String(error)}`], this.buildScopedSessionMeta(event));
     }

@@ -17,9 +17,37 @@ WxBridge is a Codex-centered gateway for connecting WeChat and other chat platfo
 
 ## Obsidian Memos
 
-This deployment writes every inbound WeChat message directly to an Obsidian Vault; it does not invoke Codex and no `/memo` or `/mm` prefix is required. Directly received attachments are copied to the configured Memos attachment directory. Configure `OBSIDIAN_VAULT_PATH`, `OBSIDIAN_MEMOS_DIR`, `OBSIDIAN_MEMOS_ATTACHMENTS_DIR`, and either `OBSIDIAN_MEMO_ALLOWED_SENDERS` or temporary `OBSIDIAN_MEMO_DISCOVERY=true`.
+In Obsidian mode, plain WeChat messages go directly to the Vault. Reply to a quoted message with `帮我记一下` to save the quoted text. Send `豆包` to start text chat and `退出聊天` to return to notes immediately. Chat also ends after 10 minutes without a chat message. WxBridge applies the attachment rules below. Configure `OBSIDIAN_VAULT_PATH`, `OBSIDIAN_MEMOS_DIR`, `OBSIDIAN_MEMOS_ATTACHMENTS_DIR`, and either `OBSIDIAN_MEMO_ALLOWED_SENDERS` or temporary `OBSIDIAN_MEMO_DISCOVERY=true`.
 
 For container deployment, copy `.env.example` to `.env`, adjust the host paths, run `docker compose build`, complete `weixin login` once with the shared state directory, then run `docker compose up -d`.
+
+### Video links and transcription
+
+Set `CODEXBRIDGE_MEDIA_ENABLED=1` to enable background media jobs. Plain YouTube, Bilibili and Douyin video links are recorded immediately. A successful download archives the original, creates a cover and queues transcription. `/总结 <link>` saves a summary and timestamped transcript, and `/转写 <link>` saves the transcript. Add `保留视频` to either command to keep the video too. A received WeChat voice message is also transcribed. Reply to a quoted video share with `把他说的话转成文字` to transcribe its audio and update the original memo when available. Summary requests can use captions or audio.
+
+If automatic download fails, the reply includes a job number. Put one finished browser download in that job's subfolder of `CODEXBRIDGE_MEDIA_INBOX_DIR`, or send `/补视频 <job-number>` with the video attached. The worker updates the original memo after the file arrives. The default inbox is `media/inbox` under the bridge state directory.
+
+For public Douyin videos, set `CODEXBRIDGE_DOUYIN_BROWSER_ENABLED=1` and run `node scripts/service/run-douyin-download.mjs <host-state-dir>/media/jobs <path-to-playwright-core>/index.mjs` on a host with Google Chrome and Playwright Core. Each download opens the public video page in a fresh Chrome context. The browser initializes its own guest session and the worker uses the media URL provided to that page. Existing Douyin jobs waiting on a manual file get one browser retry.
+
+The container includes yt-dlp and FFmpeg. Run `node scripts/service/run-media-analysis.mjs <host-state-dir>/media/jobs <whisper-cli> <whisper-model>` on the host for transcription and summaries. The worker uses a local Ollama service at `127.0.0.1:11434` and the `qwen3:4b-instruct-2507-q4_K_M` model by default. Pass a different installed Ollama model as the fourth argument to change the summary model.
+
+### 外置盘、附件和聊天记忆
+
+将 Compose 的 `WXBRIDGE_VIDEO_HOST_PATH`、`WXBRIDGE_AI_HOST_PATH` 和 `CODEXBRIDGE_STATE_HOST_PATH` 指向外置盘上的视频归档、AI 数据和运行状态目录。非容器运行时使用 `WXBRIDGE_VIDEO_DIR`、`WXBRIDGE_AI_DIR` 和 `CODEXBRIDGE_STATE_DIR`。视频归档按抖音、哔哩哔哩、YouTube 和微信分目录，视频旁的 JSON 保存标题、来源、笔记路径和 SHA-256，转写成功后旁边另有带时间戳的文本文件。
+
+- 解析下载的视频原件保存在视频归档。笔记同步封面、标题、已生成的转写和「下载」链接。
+- 微信收到的其他附件超过 20 MiB 时按需下载，正好 20 MiB 或更小的附件随笔记同步。给附件附上「按需下载」，或引用已收录的附件发「按需下载」，即可手动指定。多附件笔记可发「按需下载 2」选择当前同步附件列表里的第 2 个。
+- 把 `WXBRIDGE_DOWNLOAD_BASE_URL` 设置为其他设备可访问的 Mac 地址，例如 `http://my-mac.local:17863`。Compose 使用 `WXBRIDGE_DOWNLOAD_HOST_IP` 指定发布端口的网卡地址。下载时外置盘须挂载且 WxBridge 在线。拿到单个下载链接的设备可以取该附件。模型设置使用独立的本机端口。
+- 已有笔记可运行 `node dist/src/cli.js weixin migrate-attachments` 迁移。迁移读取微信笔记的托管附件，校验归档内容后清理已转换且无其他引用的同步副本。迁移时挂载完整 Vault 以便检查引用。早期笔记没有聊天归属标记，可在本机运行 `node dist/src/cli.js weixin on-demand "Memos/笔记名.md" 1` 手动转换第一个附件。
+- 「豆包」唤醒聊天，退出或超时后恢复记笔记。AI 数据目录内的 `聊天记忆/chat.sqlite` 按微信会话和发送者保存成功的问答。每次调用选用的厂商时带上近期对话、相关旧问答和逐步更新的偏好摘要。服务重启后重新唤醒即可续聊。摘要由当前聊天模型生成，也会使用该厂商的额度。
+
+### Local model settings
+
+Start the settings page with `CODEXBRIDGE_SETTINGS_ENABLED=1` and open http://127.0.0.1:17862 on the Mac. Inside a container set `CODEXBRIDGE_SETTINGS_BIND=container` and publish `127.0.0.1:17862:17862`. Model credentials are stored in `模型设置/models.json` inside the AI data folder with owner-only permissions. On first start the service imports existing settings from `private/models.json`. Saving a tested setting applies to subsequent requests without restarting the container.
+
+Chat and video transcription each have their own saved providers and active selection. Add a preset or a custom provider, fill in its API key, and choose a model manually or fetch its model list. Custom chat providers support OpenAI Chat Completions or Anthropic Messages. Custom transcription providers use OpenAI-compatible audio transcriptions. Test and save, then enable the provider from its module list.
+
+Video transcription starts with local Whisper. DeepSeek and OpenAI accept uploaded audio directly. Doubao Recording File Recognition 2.0 Standard needs a private TOS bucket. Configure the bucket inside the Doubao preset and grant the storage credential read, write and delete access to the `wxbridge-asr/` prefix. Configure a lifecycle rule for that prefix to clean up interrupted uploads. Keep the local worker running to use the Whisper preset.
 
 ## Documents
 

@@ -19,7 +19,13 @@ import { OpenAINativeProviderPlugin } from './providers/openai_native/plugin.js'
 import { OpenAICompatibleProviderPlugin } from './providers/openai_compatible/plugin.js';
 import { WeixinBridgeRuntime } from './runtime/weixin_bridge_runtime.js';
 import { createI18n } from './i18n/index.js';
-import { createObsidianMemoSinkFromEnv } from './services/obsidian_memo_sink.js';
+import { downloadPort } from './services/wxbridge_originals.js';
+import { createOriginals, createObsidianMemoSinkFromEnv } from './services/obsidian_memo_sink.js';
+import { ObsidianMediaWorkflow } from './services/obsidian_media_workflow.js';
+import { WxBridgeModelSettings } from './services/wxbridge_model_settings.js';
+import { WxBridgeChatMemory } from './services/wxbridge_chat_memory.js';
+import { WxBridgeChat } from './services/wxbridge_chat.js';
+import { createWxBridgeSettingsServer, wxBridgeSettingsPort } from './services/wxbridge_settings_server.js';
 
 const CLI_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(CLI_FILE), '..');
@@ -95,6 +101,18 @@ async function main(argv: string[] = process.argv.slice(2)) {
   }
   if (group === 'weixin' && command === 'serve') {
     return runWeixinServe(args);
+  }
+  if (group === 'weixin' && command === 'on-demand') {
+    const sink = createObsidianMemoSinkFromEnv();
+    if (!sink || !args[0]) throw new Error('用法：weixin on-demand <Vault 内笔记路径> [附件编号]');
+    process.stdout.write(await sink.markLocalAttachment(args[0], Number(args[1] ?? 1)) + '\n');
+    return;
+  }
+  if (group === 'weixin' && command === 'migrate-attachments') {
+    const sink = createObsidianMemoSinkFromEnv();
+    if (!sink) throw new Error('Obsidian Memos 未启用');
+    process.stdout.write('已转换附件：' + await sink.migrateAttachments() + '\n');
+    return;
   }
   if (group === 'weixin' && command === 'clear-context') {
     return runWeixinClearContext(args);
@@ -204,14 +222,33 @@ async function runWeixinServe(args: string[]) {
   const defaultCwd = path.resolve(options.cwd ?? process.env.CODEXBRIDGE_DEFAULT_CWD ?? process.cwd());
   const accountsDir = path.join(stateDir, 'weixin', 'accounts');
   const accountStore = new WeixinAccountStore({ rootDir: accountsDir });
-  const serveLock = await acquireServeLock(path.join(stateDir, 'runtime', 'weixin-serve.lock'));
+  const serveLockPath = process.env.CODEXBRIDGE_SERVE_LOCK_PATH?.trim() || path.join(stateDir, 'runtime', 'weixin-serve.lock');
+  const serveLock = await acquireServeLock(serveLockPath);
   const repositories = createFileJsonRepositories(path.join(stateDir, 'runtime'));
   const codexProfiles = loadCodexProfilesFromEnv();
   const codexAuthManager = createWeixinServeCodexAuthManager(stateDir);
-  const obsidianMemoSink = createObsidianMemoSinkFromEnv(process.env);
+  const originals = createOriginals(process.env, stateDir);
+  const obsidianMemoSink = createObsidianMemoSinkFromEnv(process.env, originals);
+  const downloadServer = obsidianMemoSink ? originals.server() : null;
+  const aiDirectory = path.resolve(process.env.WXBRIDGE_AI_DIR || path.join(stateDir, 'AI数据'));
+  const weixin = new WeixinPlatformPlugin({ accountStore });
+  const modelSettings = obsidianMemoSink ? await WxBridgeModelSettings.open(aiDirectory, path.join(stateDir, 'private', 'models.json')) : null;
+  const wxBridgeChat = modelSettings ? new WxBridgeChat(modelSettings, Date.now, undefined, new WxBridgeChatMemory(path.join(aiDirectory, '聊天记忆', 'chat.sqlite'))) : null;
+  const settingsServer = modelSettings && process.env.CODEXBRIDGE_SETTINGS_ENABLED === '1'
+    ? createWxBridgeSettingsServer(modelSettings) : null;
+  const obsidianMediaWorkflow = obsidianMemoSink && process.env.CODEXBRIDGE_MEDIA_ENABLED === '1'
+    ? new ObsidianMediaWorkflow({
+      root: path.join(stateDir, 'media', 'jobs'),
+      inbox: process.env.CODEXBRIDGE_MEDIA_INBOX_DIR?.trim() || path.join(stateDir, 'media', 'inbox'),
+      sink: obsidianMemoSink,
+      modelSettings,
+      douyinBrowser: process.env.CODEXBRIDGE_DOUYIN_BROWSER_ENABLED === '1',
+      notify: async (externalScopeId, content) => (await weixin.sendText({ externalScopeId, content })).success,
+    })
+    : null;
   const runtime = createCodexBridgeRuntime({
     platformPlugins: [
-      new WeixinPlatformPlugin({ accountStore }),
+      weixin,
     ],
     providerPlugins: [
       new OpenAINativeProviderPlugin(),
@@ -226,6 +263,8 @@ async function runWeixinServe(args: string[]) {
     codexAuthManager,
     codexGoalManager: createWeixinServeCodexGoalManager(stateDir),
     obsidianMemoSink,
+    obsidianMediaWorkflow,
+    wxBridgeChat,
     restartBridge: async ({ event }) => {
       await queueWeixinBridgeRestart({
         stateDir,
@@ -236,6 +275,7 @@ async function runWeixinServe(args: string[]) {
   const platformPlugin = runtime.registry.getPlatform('weixin') as WeixinPlatformPlugin;
   const bridgeRuntime = new WeixinBridgeRuntime({
     platformPlugin,
+    obsidianMessageMode: Boolean(obsidianMemoSink),
     bridgeCoordinator: runtime.services.bridgeCoordinator,
     automationJobs: runtime.services.automationJobs,
     agentJobs: runtime.services.agentJobs,
@@ -285,6 +325,11 @@ async function runWeixinServe(args: string[]) {
     stopped = true;
     process.stdout.write(`${i18n.t('cli.serve.stopping', { signal })}\n`);
     try {
+      downloadServer?.close();
+      downloadServer?.closeAllConnections();
+      settingsServer?.close();
+      settingsServer?.closeAllConnections();
+      await obsidianMediaWorkflow?.stop();
       await bridgeRuntime.stop();
       await nativeApi?.stop().catch(() => {});
     } finally {
@@ -309,8 +354,28 @@ async function runWeixinServe(args: string[]) {
       process.stdout.write(`native_api_provider_kind: ${binding.providerKind}\n`);
       process.stdout.write(`native_api_auth_mode: ${embeddedNativeApiOptions.authToken ? i18n.t('common.enabled') : i18n.t('common.disabled')}\n`);
     }
+    if (settingsServer) {
+      settingsServer.on('error', (error: NodeJS.ErrnoException) => {
+        process.stderr.write(`[wxbridge-settings] 无法启动本机设置页 (${error.code ?? 'unknown'})\n`);
+      });
+      settingsServer.listen(wxBridgeSettingsPort, process.env.CODEXBRIDGE_SETTINGS_BIND === 'container' ? '0.0.0.0' : '127.0.0.1', () => {
+        process.stdout.write(`wxbridge_settings: http://127.0.0.1:${wxBridgeSettingsPort}\n`);
+      });
+    }
+    if (downloadServer) {
+      await new Promise<void>((resolve, reject) => {
+        downloadServer.once('error', reject);
+        downloadServer.listen(downloadPort, process.env.WXBRIDGE_DOWNLOAD_BIND || '127.0.0.1', resolve);
+      });
+    }
+    obsidianMediaWorkflow?.start();
     await bridgeRuntime.start();
   } finally {
+    downloadServer?.close();
+    downloadServer?.closeAllConnections();
+    settingsServer?.close();
+    settingsServer?.closeAllConnections();
+    await obsidianMediaWorkflow?.stop();
     await nativeApi?.stop().catch(() => {});
     await stopRuntimeProviderPlugins(runtime.registry.listProviders());
     await serveLock.release();

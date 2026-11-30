@@ -192,7 +192,15 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       });
       return null;
     }
-    const text = extractText(payload.item_list ?? []);
+    const items = payload.item_list ?? [];
+    const text = extractText(items);
+    const quote = items.find(item => item?.ref_msg)?.ref_msg;
+    const reference = quote ? {
+      messageId: stringValue(quote.message_item?.msg_id),
+      text: stringValue(quote.message_item?.text_item?.text) ?? '',
+      title: stringValue(quote.title) ?? '',
+      video: Number(quote.message_item?.type) === MessageItemType.VIDEO,
+    } : undefined;
     const { attachments, errors: attachmentErrors } = await this.downloadInboundAttachments(payload);
     if (!text && attachments.length === 0 && attachmentErrors.length === 0) {
       debugWeixin('drop_message', {
@@ -224,6 +232,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       externalScopeId: scope.externalScopeId,
       text,
       attachments,
+      ...(reference ? { reference } : {}),
       metadata: {
         weixin: {
           senderId,

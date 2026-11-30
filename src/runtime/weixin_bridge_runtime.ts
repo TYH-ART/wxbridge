@@ -136,6 +136,7 @@ interface WeixinBridgeRuntimeOptions {
   previewIntervalMs?: number;
   typingKeepaliveMs?: number;
   inboundAttachmentMergeWindowMs?: number;
+  obsidianMessageMode?: boolean;
   automationPollMs?: number;
   internalThreadCleanupMs?: number;
   locale?: string | null;
@@ -165,6 +166,7 @@ export class WeixinBridgeRuntime {
   typingKeepaliveMs: number;
 
   inboundAttachmentMergeWindowMs: number;
+  private readonly obsidianMessageMode: boolean;
 
   automationPollMs: number;
 
@@ -206,6 +208,7 @@ export class WeixinBridgeRuntime {
     previewIntervalMs = 3000,
     typingKeepaliveMs = WeixinBridgeRuntime.DEFAULT_TYPING_KEEPALIVE_MS,
     inboundAttachmentMergeWindowMs = 3000,
+    obsidianMessageMode = false,
     automationPollMs = 30_000,
     internalThreadCleanupMs = 24 * 60 * 60 * 1000,
     locale = null,
@@ -221,6 +224,7 @@ export class WeixinBridgeRuntime {
     this.previewIntervalMs = previewIntervalMs;
     this.typingKeepaliveMs = typingKeepaliveMs;
     this.inboundAttachmentMergeWindowMs = inboundAttachmentMergeWindowMs;
+    this.obsidianMessageMode = obsidianMessageMode;
     this.automationPollMs = automationPollMs;
     this.internalThreadCleanupMs = internalThreadCleanupMs;
     this.i18n = createI18n(locale);
@@ -298,7 +302,7 @@ export class WeixinBridgeRuntime {
       return undefined;
     }
     const command = parseSlashCommand(String(event?.text ?? ''));
-    if (command) {
+    if (command && !this.obsidianMessageMode) {
       await this.flushPendingInboundMerge(event.externalScopeId);
       if (shouldScheduleSlashCommand(command)) {
         const task = this.processInboundEventWithOptions(event, { deferPostResponseAction: true }).catch(async (error) => {
@@ -366,6 +370,10 @@ export class WeixinBridgeRuntime {
     const scopeId = String(event?.externalScopeId ?? '');
     if (!scopeId) {
       return this.processInboundEvent(event);
+    }
+
+    if (this.obsidianMessageMode) {
+      return this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(event));
     }
 
     const pending = this.pendingInboundMerges.get(scopeId) ?? null;
