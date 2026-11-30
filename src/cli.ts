@@ -111,7 +111,7 @@ async function main(argv: string[] = process.argv.slice(2)) {
   if (group === 'weixin' && command === 'migrate-attachments') {
     const sink = createObsidianMemoSinkFromEnv();
     if (!sink) throw new Error('Obsidian Memos 未启用');
-    process.stdout.write('已转换附件：' + await sink.migrateAttachments() + '\n');
+    process.stdout.write('已更新附件或视频链接：' + await sink.migrateAttachments() + '\n');
     return;
   }
   if (group === 'weixin' && command === 'clear-context') {

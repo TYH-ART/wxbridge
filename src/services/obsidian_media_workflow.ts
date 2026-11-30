@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { resolveFfmpegPath, resolveFfprobePath } from '../core/media_tool_paths.js';
 import type { InboundAttachment, InboundTextEvent } from '../types/platform.js';
 import type { ObsidianMemoSink, ObsidianMediaUpdate } from './obsidian_memo_sink.js';
 import type { WxBridgeModelSettings } from './wxbridge_model_settings.js';
@@ -221,7 +222,11 @@ export class ObsidianMediaWorkflow {
         if (job.stage === 'queued') await this.prepare(job);
         if (job.stage === 'waiting-file') await this.checkInbox(job);
         if (job.stage === 'downloading-douyin') await this.checkDouyinDownload(job);
-        if (job.stage === 'analyzing') await this.finishAnalysis(job);
+        if (job.stage === 'analyzing' && job.request.action === 'archive') {
+          await this.finish(job, '视频已归档。', 'finished');
+        } else if (job.stage === 'analyzing') {
+          await this.finishAnalysis(job);
+        }
         if (job.stage === 'cloud-transcribing') await this.resumeLocalTranscription(job);
         if (job.stage === 'remote-transcribing') this.startRemoteTranscription(job);
       } catch (error) {
@@ -265,13 +270,15 @@ export class ObsidianMediaWorkflow {
     if (source && (job.request.keepVideo || (job.request.platform && videoExtensions.has(path.extname(source)) && await this.isVideoFile(path.join(dir, source))))) {
       update.video = { localPath: path.join(dir, source), extension: path.extname(source), platform: job.request.platform, url: job.request.url };
     }
-    if (job.request.action === 'archive' && !update.video) {
-      throw new Error('归档任务缺少视频原件');
+    if (job.request.action === 'archive') {
+      if (!update.video) throw new Error('归档任务缺少视频原件');
+      await this.finish(job, '视频已归档。', 'finished', update);
+      return;
     }
     if (!transcript) {
       try {
         if (!source && !archivedPath) throw new Error('Missing audio input.');
-        await run('ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-i',
+        await run(resolveFfmpegPath(), ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-i',
           archivedPath ?? path.join(dir, source), '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', path.join(dir, 'input.wav')],
         { signal: this.abort.signal, timeout: mediaTimeout });
       } catch (error) {
@@ -294,7 +301,7 @@ export class ObsidianMediaWorkflow {
 
   private async queueLocalAnalysis(job: Job, update: ObsidianMediaUpdate, transcript?: string) {
     await this.options.sink.updateMedia(job.note, { ...update, status: '正在转写或生成摘要。' });
-    await writeJson(path.join(this.jobDir(job.id), 'analysis.json'), { type: job.request.action === 'archive' ? 'transcript' : job.request.action, transcript });
+    await writeJson(path.join(this.jobDir(job.id), 'analysis.json'), { type: job.request.action, transcript });
     job.stage = 'analyzing';
     job.notice = undefined;
     await this.save(job);
@@ -415,7 +422,7 @@ export class ObsidianMediaWorkflow {
       throw error;
     });
     if (!stat || stat.size <= 0 || stat.size > maxVideoBytes) return false;
-    const result = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_type',
+    const result = await run(resolveFfprobePath(), ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_type',
       '-of', 'csv=p=0', file], { signal: this.abort.signal, timeout: 30_000 }).catch(() => null);
     return result?.stdout.trim() === 'video';
   }

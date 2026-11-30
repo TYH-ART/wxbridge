@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { parseMediaRequest } from '../../src/services/obsidian_media_workflow.js';
+import { promisify } from 'node:util';
+import { resolveFfmpegPath } from '../../src/core/media_tool_paths.js';
+import { ObsidianMediaWorkflow, parseMediaRequest } from '../../src/services/obsidian_media_workflow.js';
 import { WxBridgeOriginals, syncLimit } from '../../src/services/wxbridge_originals.js';
 import { createObsidianMemoSinkFromEnv } from '../../src/services/obsidian_memo_sink.js';
 
@@ -48,7 +51,7 @@ test('updating a video task keeps the original note and attachments and does not
     assert.match(note, /视频摘要/);
     assert.match(note, /转写/);
     assert.match(note, /mime: "image\/png"/);
-    assert.equal(note.match(/\[下载\]/gu)?.length, 1);
+    assert.equal(note.match(/\[下载原视频\]/gu)?.length, 1);
     const archived = await sink.findArchivedVideo(update.id);
     assert.match(archived, /YouTube/u);
     assert.equal(await fs.readFile(archived, 'utf8'), 'video fixture');
@@ -104,7 +107,87 @@ test('size boundary, manual conversion, migration and download from a second cli
   await fs.writeFile(legacy, '---\nsource: wechat\nwechatMsgId: legacy\nattachments:\n  - path: Memos/_attachments/video-0123456789ab.mp4\n    name: video-0123456789ab.mp4\n    mime: video/mp4\n    managed: true\n---\nhttps://v.douyin.com/abc-123/\n');
   assert.equal(await sink.migrateAttachments(), 1);
   assert.equal(await sink.migrateAttachments(), 0);
-  assert.match(await fs.readFile(legacy, 'utf8'), /\[下载\]/u);
+  assert.match(await fs.readFile(legacy, 'utf8'), /\[下载原视频\]/u);
   assert.equal(await fs.readFile(await sink.findArchivedVideo('0123456789ab'), 'utf8'), 'legacy video');
   await assert.rejects(fs.access(file));
+});
+
+test('WeChat video offers compressed playback without writing video to the synced vault', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wxbridge-preview-'));
+  const originals = new WxBridgeOriginals(path.join(root, 'private'));
+  const server = originals.server();
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    originals.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const source = path.join(root, 'demo.mp4');
+  await promisify(execFile)(resolveFfmpegPath(), [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=25', '-t', '2',
+    '-c:v', 'libx264', '-threads', '1', '-crf', '10', source,
+  ]);
+  const vault = path.join(root, 'vault');
+  const sink = createObsidianMemoSinkFromEnv({ OBSIDIAN_VAULT_PATH: vault, OBSIDIAN_MEMO_DISCOVERY: 'true' }, originals);
+  const { relativePath } = await sink.write({
+    content: '微信附件', messageId: 'inline-video',
+    attachments: [{ kind: 'video', mimeType: 'application/octet-stream', localPath: source }],
+  });
+  const filename = path.join(vault, relativePath);
+  const note = await fs.readFile(filename, 'utf8');
+  assert.match(note, /▶ 视频/u);
+  assert.match(note, /!\[视频封面\]/u);
+  const token = /\/preview\/([a-f0-9]{32})/u.exec(note)[1];
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const base = 'http://127.0.0.1:' + address.port;
+  const preview = await fetch(base + '/preview/' + token, { headers: { Range: 'bytes=0-127' } });
+  assert.equal(preview.status, 206);
+  assert.match(preview.headers.get('content-range'), /^bytes 0-127\//u);
+  assert.equal(preview.headers.get('content-type'), 'video/mp4');
+  assert.match(preview.headers.get('cache-control'), /no-store/u);
+  const firstBytes = Buffer.from(await preview.arrayBuffer());
+  assert.equal(firstBytes.toString('ascii', 4, 8), 'ftyp');
+  const downloaded = await fetch(base + '/files/' + token);
+  assert.equal(downloaded.status, 200);
+  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), await fs.readFile(source));
+  assert.equal((await fetch(base + '/preview/' + token, { headers: { Range: 'bytes=99999999-' } })).status, 416);
+  assert.equal(await fs.readFile(filename, 'utf8'), note);
+  assert((await fs.readdir(path.join(vault, 'Memos/_attachments'))).every(file => file.endsWith('.jpg')));
+
+  await fs.writeFile(filename, note.replace(/^\*\*▶ 视频\*\*[^\n]+$/mu,
+    'demo.mp4 · [下载](<' + base + '/files/' + token + '>)'));
+  assert.equal(await sink.migrateAttachments(), 1);
+  assert.equal(await sink.migrateAttachments(), 0);
+  assert.match(await fs.readFile(filename, 'utf8'), /\[播放压缩版\]/u);
+});
+
+test('archive jobs finish without extracting audio or queuing transcription', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wxbridge-archive-only-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const jobRoot = path.join(root, 'jobs');
+  const archive = path.join(root, 'sample.mp4');
+  await promisify(execFile)(resolveFfmpegPath(), [
+    '-v', 'error', '-f', 'lavfi', '-i', 'color=s=96x96:d=0.2', '-c:v', 'libx264', archive,
+  ]);
+  // A video without an audio track should still archive successfully.
+  const updates = [];
+  const media = new ObsidianMediaWorkflow({ root: jobRoot, inbox: path.join(root, 'inbox'),
+    sink: { write: async () => ({ relativePath: 'test.md', duplicate: false, attachmentCount: 0 }),
+      updateMedia: async (_note, update) => { updates.push(update); } },
+    notify: async () => true,
+  });
+  const reply = await media.accept({ content: 'https://youtu.be/jNQXAC9IVRw', scopeId: 'scope', senderId: 'sender',
+    messageId: 'link', attachments: [] });
+  const id = reply.match(/[a-f0-9]{12}/u)[0];
+  const jobFile = path.join(jobRoot, id, 'job.json');
+  const job = JSON.parse(await fs.readFile(jobFile, 'utf8'));
+  await fs.copyFile(archive, path.join(jobRoot, id, 'manual.mp4'));
+  await fs.writeFile(jobFile, JSON.stringify({ ...job, input: 'manual.mp4' }));
+  await media['tick']();
+  assert.equal(updates[0].status, '视频已归档。');
+  assert(updates[0].video);
+  assert.equal(JSON.parse(await fs.readFile(jobFile, 'utf8')).stage, 'finished');
+  assert.deepEqual(await fs.readdir(path.join(jobRoot, id)), ['job.json']);
 });
