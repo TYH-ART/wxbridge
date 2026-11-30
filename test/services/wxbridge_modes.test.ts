@@ -180,7 +180,8 @@ test('chat and transcription vendors are configured and switched independently',
   const view = await (await fetch(url + '/api/providers')).text();
   assert(!view.includes('secret-'));
   assert.match(view, /a-model/);
-  assert.equal((await fs.stat(filename)).mode & 0o777, 0o600);
+  // Windows reports an emulated mode. POSIX exposes the owner-only bits we set.
+  if (process.platform !== 'win32') assert.equal((await fs.stat(filename)).mode & 0o777, 0o600);
 });
 
 test('direct transcription sends WAV multipart and offsets segment timestamps', async () => {

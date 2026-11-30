@@ -43,7 +43,7 @@ The container includes yt-dlp and FFmpeg. Run `node scripts/service/run-media-an
 
 ### Local model settings
 
-Start the settings page with `CODEXBRIDGE_SETTINGS_ENABLED=1` and open http://127.0.0.1:17862 on the Mac. Inside a container set `CODEXBRIDGE_SETTINGS_BIND=container` and publish `127.0.0.1:17862:17862`. Model credentials are stored in `模型设置/models.json` inside the AI data folder with owner-only permissions. On first start the service imports existing settings from `private/models.json`. Saving a tested setting applies to subsequent requests without restarting the container.
+Start the settings page with `CODEXBRIDGE_SETTINGS_ENABLED=1` and open http://127.0.0.1:17862 on the Mac. Inside a container set `CODEXBRIDGE_SETTINGS_BIND=container` and publish `127.0.0.1:17862:17862`. Model credentials are stored in `模型设置/models.json` inside the AI data folder with owner-only permissions on macOS and Linux. On first start the service imports existing settings from `private/models.json`. Saving a tested setting applies to subsequent requests without restarting the container.
 
 Chat and video transcription each have their own saved providers and active selection. Add a preset or a custom provider, fill in its API key, and choose a model manually or fetch its model list. Custom chat providers support OpenAI Chat Completions or Anthropic Messages. Custom transcription providers use OpenAI-compatible audio transcriptions. Test and save, then enable the provider from its module list.
 
