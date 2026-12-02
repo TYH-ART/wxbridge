@@ -69,6 +69,9 @@ test('wake, quoted save, API failure and ten-minute timeout coexist with archive
   assert.equal(mediaCalls[1].reference.messageId, 'share');
   assert.equal(await send('重新转写', { messageId: 'share', text: link, title: '' }), '转写已排队');
   assert.equal(mediaCalls[2].forceTranscription, true);
+  assert.equal(await send('提取文字', { messageId: 'share', text: link, title: '' }), '转写已排队');
+  assert.equal(mediaCalls[3].reference.messageId, 'share');
+  assert.match(await send('提取文字'), /请引用/u);
 });
 
 test('quoted video goes to the original archive note and does not create a copy', async t => {
@@ -302,4 +305,36 @@ test('chat remembers across vendors, restart and idle sessions, with scoped long
   await chat.handle('b', '豆包');
   await chat.handle('b', '我通常喝什么？');
   assert.doesNotMatch(last, /乌龙茶/u);
+});
+
+test('memory questions get a local answer from the current chat and specific follow-ups send the history', async t => {
+  const { WxBridgeChatMemory } = await import('../../src/services/wxbridge_chat_memory.js');
+  const memory = new WxBridgeChatMemory();
+  t.after(() => memory.close());
+  const probe = '你记得之前的聊天内容吗';
+  memory.record('chat', 'model', '你是啥模型', '我是 DeepSeek。');
+  memory.record('chat', 'old-probe', probe, '我看不到之前的聊天记录。');
+  const settings = { get: async () => ({ chat: { provider: 'deepseek' as const, model: 'test', apiKey: 'test', revision: 'test' } }) };
+  const payloads = [];
+  const chat = new WxBridgeChat(settings, Date.now, (config, messages) => completeChat(config, messages, async (_url, init) => {
+    payloads.push(JSON.parse(String(init.body)));
+    return Response.json({ choices: [{ message: { content: 'DeepSeek。' } }] });
+  }), memory);
+
+  assert.equal(await chat.handle('chat', probe), null);
+  await chat.handle('chat', '豆包');
+  await chat.handle('other-chat', '豆包');
+  assert.match(await chat.handle('chat', probe + '？', 'new-probe'), /记得。.*你是啥模型/u);
+  assert.match(await chat.handle('other-chat', '你有记忆吗？'), /还没有保存的 AI 问答/u);
+  assert.match(await chat.handle('chat', '你会记下来吗'), /你是啥模型/u);
+  assert.equal(payloads.length, 0);
+
+  assert.equal(await chat.handle('chat', '你刚才说自己是什么模型？'), 'DeepSeek。');
+  assert.equal(payloads.length, 1);
+  assert.match(payloads[0].messages[0].content, /WxBridge 会保存这个微信聊天/u);
+  assert.deepEqual(payloads[0].messages.slice(1, 3), [
+    { role: 'user', content: '你是啥模型' },
+    { role: 'assistant', content: '我是 DeepSeek。' },
+  ]);
+  assert.equal(memory.previous('chat', 'new-probe'), undefined);
 });

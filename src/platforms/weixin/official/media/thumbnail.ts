@@ -47,19 +47,22 @@ export async function probeMediaInfo(filePath: string): Promise<ProbedMediaInfo 
 }
 
 export async function createVideoThumbnailJpeg(filePath: string): Promise<{
+  info: ProbedMediaInfo | null;
   filePath: string;
   cleanup: () => Promise<void>;
 } | null> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codexbridge-weixin-thumb-'));
   const outputPath = path.join(tempDir, 'thumb.jpg');
   try {
+    const info = await probeMediaInfo(filePath);
+    const seconds = Math.min(5, (info?.durationMs || 0) / 10000);
     await execFileAsync(ffmpegPath, [
       '-hide_banner',
       '-loglevel',
       'error',
       '-y',
       '-ss',
-      '0',
+      String(seconds),
       '-i',
       filePath,
       '-frames:v',
@@ -71,6 +74,7 @@ export async function createVideoThumbnailJpeg(filePath: string): Promise<{
       outputPath,
     ]);
     return {
+      info,
       filePath: outputPath,
       cleanup: async () => {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});

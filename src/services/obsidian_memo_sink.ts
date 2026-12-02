@@ -1,3 +1,4 @@
+import { createVideoThumbnailJpeg } from '../platforms/weixin/official/media/thumbnail.js';
 import crypto from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { parseMediaRequest } from './obsidian_media_workflow.js';
@@ -5,8 +6,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { parseDocument } from 'yaml';
 import { defaultCodexBridgeStateDir } from '../platforms/weixin/config.js';
-import { createVideoThumbnailJpeg } from '../platforms/weixin/official/media/thumbnail.js';
-import { WxBridgeOriginals, syncLimit, type Download, type VideoInfo } from './wxbridge_originals.js';
+import { WxBridgeOriginals, type Download, type VideoInfo } from './wxbridge_originals.js';
+import { transcriptParagraph } from './wxbridge_transcript_text.js';
 import type { InboundAttachment } from '../types/platform.js';
 
 export type ObsidianMemoType = 'note' | 'task';
@@ -21,6 +22,7 @@ export interface ObsidianMemoWriteInput {
   attachments?: InboundAttachment[];
   onDemand?: boolean;
   scopeId?: string;
+  mediaSource?: { url: string; platform?: VideoInfo['platform'] };
 }
 
 export interface ObsidianMemoWriteResult {
@@ -41,11 +43,11 @@ export interface ObsidianMediaUpdate {
   title?: string;
   summary?: string;
   transcript?: string;
-  transcriptionProvider?: string;
   status?: string;
   video?: { localPath: string; extension: string; platform?: VideoInfo['platform']; url?: string };
 }
 
+interface MemoVideo { id: string; token: string; path: string; stream?: string; card?: string; width?: number; height?: number; duration?: number; poster?: string; watch?: string; synced?: boolean }
 interface Attachment { path: string; name: string; mime: string; size: number; managed: boolean }
 interface SinkOptions {
   originals: WxBridgeOriginals;
@@ -59,7 +61,7 @@ interface SinkOptions {
 
 export class ObsidianMemoSink implements ObsidianMemoSinkLike {
   public readonly enabled = true;
-  private readonly mediaUpdates = new Map<string, Promise<void>>();
+  private readonly mediaUpdates = new Map<string, Promise<unknown>>();
 
   public constructor(private readonly options: SinkOptions) {
     for (const directory of [options.originals.directory, options.originals.videos]) {
@@ -101,28 +103,39 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
     const note = relativeVaultPath(this.options.vaultPath, memoPath);
     const attachments: Attachment[] = [];
     const downloads: Download[] = [];
-    let covers = '';
+    const videos: MemoVideo[] = [];
+    let videoTitle: string | undefined;
     for (const [index, item] of (input.attachments ?? []).entries()) {
       if (!item.localPath) continue;
       const name = item.fileName || path.basename(item.localPath);
       const fileName = formatMemoBasename(createdAt) + '-' + safePart(stableId) + '-' + (index + 1) + '-' + safeFileName(name);
-      const mime = item.mimeType || inferMime(name);
-      const videoMime = mime.startsWith('video/') ? mime : inferMime(name);
-      const size = (await fs.stat(item.localPath)).size;
-      const video: VideoInfo | undefined = item.kind === 'video' || videoMime.startsWith('video/')
-        ? { platform: 'wechat', title: path.parse(name).name, id: safePart(stableId) + '-' + (index + 1), note } : undefined;
-      if (size > syncLimit || input.onDemand || video) {
-        downloads.push(await this.options.originals.save(item.localPath, note + '/' + fileName, name,
-          video ? (videoMime.startsWith('video/') ? videoMime : 'video/mp4') : mime, video));
-        if (video) covers += await this.cover(item.localPath, video.id);
+      const inferred = inferMime(name);
+      const mime = item.mimeType && item.mimeType !== 'application/octet-stream' ? item.mimeType
+        : item.kind === 'video' && !inferred.startsWith('video/') ? 'video/mp4' : inferred;
+      if (mime.startsWith('video/') || item.kind === 'video') {
+        const id = safePart(stableId) + '-' + (index + 1);
+        const title = directVideoTitle(name);
+        const extension = videoExtension(name, mime);
+        const video = await this.options.originals.save(item.localPath, note + '/' + fileName,
+          title + extension, inferMime('video' + extension),
+          { platform: 'wechat', id, title, note });
+        videos.push(await this.embedVideo(id, video.token, item.localPath));
+        videoTitle ??= title;
         continue;
       }
+      if (input.onDemand) {
+        downloads.push(await this.options.originals.save(item.localPath, note + '/' + fileName, name, mime));
+        continue;
+      }
+      const { size } = await fs.stat(item.localPath);
       const destination = path.join(this.options.attachmentDirectory, fileName);
       await atomicCopy(item.localPath, destination);
       attachments.push({ path: relativeVaultPath(this.options.vaultPath, destination), name, mime, size, managed: true });
     }
     const timestamp = formatLocalIso(createdAt);
-    const body = this.formatBody(content);
+    const body = input.mediaSource || videos.length
+      ? '\n' + (videoTitle ?? '视频') + videos.map(video => '\n\n' + videoEmbed(video)).join('')
+      : this.formatBody(content);
     const frontmatter = [
       '---',
       `created: ${timestamp}`,
@@ -134,12 +147,15 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
       'completedAt:',
       `attachments: ${attachments.length ? '\n' + attachments.map((item) => `  - path: ${yamlString(item.path)}\n    name: ${yamlString(item.name)}\n    mime: ${yamlString(item.mime)}\n    size: ${item.size}\n    managed: true`).join('\n') : '[]'}`,
       ...(downloads.length ? ['wxbridgeDownloads: ' + JSON.stringify(downloads)] : []),
+      ...(videos.length ? ['wxbridgeVideos: ' + JSON.stringify(videos)] : []),
+      ...(input.mediaSource ? ['wxbridgeMediaSource: ' + JSON.stringify(input.mediaSource)] : []),
+      ...(input.mediaSource || videos.length ? ['wxbridgeSourceText: ' + yamlString(content)] : []),
       ...(input.scopeId && input.senderId ? ['wxbridgeOwner: ' + scopeHash(JSON.stringify([input.scopeId, input.senderId]))] : []),
       `wechatMsgId: ${yamlString(messageId || stableId)}`,
       '---',
       '',
     ].join('\n');
-    const document = `${frontmatter}${body}${covers}${this.downloadLinks(downloads)}\n`;
+    const document = `${frontmatter}${body}${this.downloadLinks(downloads)}\n`;
     try {
       await fs.writeFile(memoPath, document, { encoding: 'utf8', flag: 'wx' });
     } catch (error) {
@@ -151,7 +167,7 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
     return {
       relativePath: relativeVaultPath(this.options.vaultPath, memoPath),
       duplicate: false,
-      attachmentCount: attachments.length + downloads.length,
+      attachmentCount: attachments.length + downloads.length + videos.length,
     };
   }
 
@@ -173,9 +189,22 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
     const meta = parseHeader(header).toJS();
     const synced = (meta.attachments ?? []).filter((a: Attachment) => a.mime?.startsWith('video/'));
     const remote = (meta.wxbridgeDownloads ?? []).filter((a: Download) => a.mime?.startsWith('video/'));
-    if (synced.length + remote.length !== 1) return null;
-    const file = synced.length ? await this.attachmentFile(synced[0].path) : (await this.options.originals.locate(remote[0].token))?.file;
+    const videos: MemoVideo[] = meta.wxbridgeVideos ?? [];
+    if (synced.length + remote.length + videos.length !== 1) return null;
+    const token = videos[0]?.token ?? remote[0]?.token;
+    const file = token ? (await this.options.originals.locate(token))?.file
+      ?? (videos[0] ? await this.attachmentFile(videos[0].path) : null)
+      : await this.attachmentFile(synced[0].path);
     return file ? { file, note: relativeVaultPath(this.options.vaultPath, memoPath) } : null;
+  }
+
+  public async sourceText(note: string): Promise<string | undefined> {
+    const file = path.resolve(this.options.vaultPath, note);
+    assertInside(this.options.memoDirectory, file);
+    const content = await fs.readFile(file, 'utf8').catch(() => null);
+    if (!content) return undefined;
+    const [header, body] = splitMemo(content);
+    return parseHeader(header).toJS().wxbridgeSourceText ?? body.trim().split('\n')[0];
   }
 
   private async findMessage(id: string) {
@@ -201,23 +230,56 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
     return items.length ? '\n\n' + items.map(item => this.options.originals.link(item)).join('\n\n') : '';
   }
 
-  private async cover(source: string, id: string) {
-    const target = path.join(this.options.attachmentDirectory, 'cover-' + id + '.jpg');
-    const thumb = await createVideoThumbnailJpeg(source);
-    if (!thumb) return '';
+  private async embedVideo(id: string, token: string, source: string): Promise<MemoVideo> {
+    const thumbnail = await createVideoThumbnailJpeg(source);
     try {
-      await atomicCopy(thumb.filePath, target);
-      return '\n\n![视频封面](<' + relativeVaultPath(this.options.memoDirectory, target) + '>)';
-    } finally { await thumb.cleanup(); }
+      const poster = thumbnail ? (await fs.readFile(thumbnail.filePath)).toString('base64') : undefined;
+      const info = thumbnail?.info;
+      const w = info?.width || 320;
+      const h = info?.height || 180;
+      const scale = Math.min(320 / w, 240 / h);
+      return { id, token, path: '', card: this.options.originals.baseUrl + '/card/' + token, poster,
+        width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)),
+        duration: Math.round((info?.durationMs || 0) / 1000) };
+    } finally { await thumbnail?.cleanup(); }
+  }
+
+  public async keepOriginalVideo(token: string): Promise<boolean> {
+    const video = await this.options.originals.coverVideo(token);
+    if (!video) return false;
+    const file = path.resolve(this.options.vaultPath, video.note);
+    assertInside(await fs.realpath(this.options.memoDirectory), await fs.realpath(file));
+    return this.editMedia(file, async () => {
+      await this.convertLegacyVideo(file);
+      const original = await fs.readFile(file, 'utf8');
+      const [header, body] = splitMemo(original);
+      const doc = parseHeader(header);
+      const videos: MemoVideo[] = doc.toJS().wxbridgeVideos ?? [];
+      const item = videos.find(item => item.token === token);
+      if (!item) return false;
+      const destination = path.join(this.options.attachmentDirectory, 'original-video-' + token + videoExtension(video.file, video.mime));
+      if ((await fs.stat(destination).catch(() => null))?.size !== video.size) await atomicCopy(video.file, destination);
+      if (item.synced) return true;
+      const old = videoEmbed(item);
+      if (!body.includes(old)) return false;
+      const kept = { id: item.id, token, path: relativeVaultPath(this.options.vaultPath, destination), synced: true };
+      doc.set('wxbridgeVideos', videos.map(row => row === item ? kept : row));
+      await replaceMemo(file, original, serializeHeader(doc) + '\n---\n' + body.replace(old, () => videoEmbed(kept)));
+      return true;
+    });
   }
 
   public async updateMedia(relativePath: string, update: ObsidianMediaUpdate): Promise<void> {
     const resolved = path.resolve(this.options.vaultPath, relativePath);
+    return this.editMedia(resolved, () => this.writeMediaUpdate(resolved, update));
+  }
+
+  private async editMedia<T>(resolved: string, edit: () => Promise<T>): Promise<T> {
     const previous = this.mediaUpdates.get(resolved) ?? Promise.resolve();
-    const pending = previous.catch(() => {}).then(() => this.writeMediaUpdate(resolved, update));
+    const pending = previous.catch(() => {}).then(edit);
     this.mediaUpdates.set(resolved, pending);
     try {
-      await pending;
+      return await pending;
     } finally {
       if (this.mediaUpdates.get(resolved) === pending) this.mediaUpdates.delete(resolved);
     }
@@ -226,48 +288,152 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
   private async writeMediaUpdate(memoPath: string, update: ObsidianMediaUpdate): Promise<void> {
     assertInside(this.options.memoDirectory, memoPath);
     const original = await fs.readFile(memoPath, 'utf8');
-    const [frontmatter, body] = splitMemo(original);
-    let metadata = frontmatter;
-    let appended = '';
+    const [frontmatter, currentBody] = splitMemo(original);
+    const doc = parseHeader(frontmatter);
+    const meta = doc.toJS();
+    let videos: MemoVideo[] = meta.wxbridgeVideos ?? [];
+    let body = currentBody;
+
     if (update.video) {
-      if (!/^[a-f0-9]{12}$/u.test(update.id) || !/^\.[a-z0-9]{1,8}$/u.test(update.video.extension)) throw new Error('视频编号或格式无效');
-      const name = 'video-' + update.id + update.video.extension;
-      const info: VideoInfo = { platform: update.video.platform ?? 'other', title: update.title || name,
-        id: update.id, url: update.video.url, note: relativeVaultPath(this.options.vaultPath, memoPath) };
-      const download = await this.options.originals.save(update.video.localPath, 'video:' + update.id,
-        (update.title || 'video-' + update.id).slice(0, 160) + update.video.extension, inferMime(name), info);
-      const doc = parseHeader(frontmatter);
-      const items: Download[] = doc.toJS().wxbridgeDownloads ?? [];
-      if (!items.some(item => item.token === download.token)) {
-        doc.set('wxbridgeDownloads', [...items, download]);
-        metadata = serializeHeader(doc);
-        appended = await this.cover(update.video.localPath, update.id) + this.downloadLinks([download]);
+      const { localPath, extension, platform, url } = update.video;
+      if (!/^[a-f0-9]{12}$/u.test(update.id) || !/^\.[a-z0-9]{1,8}$/u.test(extension)) {
+        throw new Error('视频编号或格式无效');
       }
+      const title = cleanVideoTitle(update.title || '视频');
+      const note = relativeVaultPath(this.options.vaultPath, memoPath);
+      const download = await this.options.originals.save(localPath, 'video:' + update.id, title + extension,
+        inferMime('video' + extension), { platform: platform ?? 'other', title, id: update.id, url, note });
+      const previous = videos.find(item => item.id === update.id);
+      const video = previous?.synced && previous.token === download.token ? previous : await this.embedVideo(update.id, download.token, localPath);
+      if (previous) {
+        body = body.replace(videoEmbed(previous), () => videoEmbed(video));
+      } else {
+        const parts = body.startsWith('\n\n') ? ['', body.trim()] : splitVideoBody(body);
+        const share = url && !meta.wxbridgeMediaSource ? splitLegacyShare(parts[1]) : null;
+        body = videoBody(meta.wxbridgeMediaSource?.title ? parts[0] : title, [videoEmbed(video), share?.remainder ?? parts[1]]);
+        if (share) doc.set('wxbridgeSourceText', share.text);
+      }
+      videos = [...videos.filter(item => item.id !== update.id), video];
+      doc.set('wxbridgeVideos', videos);
+      if ((meta.wxbridgeMediaSource || url) && !meta.wxbridgeMediaSource?.title) {
+        doc.set('wxbridgeMediaSource', { url, platform, ...meta.wxbridgeMediaSource, title });
+      }
+    } else if (update.title && meta.wxbridgeMediaSource && !meta.wxbridgeMediaSource.title) {
+      const title = cleanVideoTitle(update.title);
+      body = videoBody(title, [splitVideoBody(body)[1]]);
+      doc.set('wxbridgeMediaSource', { ...meta.wxbridgeMediaSource, title });
     }
 
+    if (update.summary) body = setMediaSection(body, 'summary', '### 摘要\n\n' + update.summary);
     if (update.transcript) {
-      const videos: Download[] = (parseHeader(metadata).toJS().wxbridgeDownloads ?? []).filter((item: Download) => item.mime.startsWith('video/'));
-      if (videos.length === 1) await this.options.originals.saveTranscript(videos[0].token, update.transcript);
+      const text = transcriptParagraph(update.transcript);
+      if (text) {
+        if (videos.length === 1) await this.options.originals.saveTranscript(videos[0].token, text);
+        body = setMediaSection(body, 'transcript', text);
+      }
     }
-    const start = `<!-- wxbridge-media:${update.id}:start -->`;
-    const end = `<!-- wxbridge-media:${update.id}:end -->`;
-    const sections = [update.title && `## ${update.title.replace(/[\r\n]+/gu, ' ')}`,
-      update.status, update.summary && `### 摘要\n\n${update.summary}`,
-      update.transcript && `### 转写${update.transcriptionProvider ? ' · ' + update.transcriptionProvider.replace(/[\r\n]+/gu, ' ') : ''}\n\n${update.transcript}`].filter(Boolean);
-    const block = [start, ...sections.map(section => section.replaceAll(start, '').replaceAll(end, '')), end].join('\n\n');
-    const from = body.indexOf(start);
-    const to = body.indexOf(end, from + start.length);
-    const updated = from >= 0 && to >= 0
-      ? `${body.slice(0, from)}${block}${body.slice(to + end.length)}`
-      : `${body.trimEnd()}\n\n${block}\n`;
-    const temporary = `${memoPath}.${crypto.randomUUID()}.tmp`;
-    try {
-      await fs.writeFile(temporary, `${metadata}\n---\n${updated}${appended}`, { flag: 'wx' });
-      if (await fs.readFile(memoPath, 'utf8') !== original) throw new Error('Memo 正在编辑，稍后重试');
-      await fs.rename(temporary, memoPath);
-    } finally {
-      await fs.unlink(temporary).catch(() => {});
+    const next = serializeHeader(doc) + '\n---\n' + body;
+    if (next !== original) await replaceMemo(memoPath, original, next);
+  }
+
+  public async migrateVideos(): Promise<number> {
+    let updated = 0;
+    for (const name of await fs.readdir(this.options.memoDirectory)) {
+      if (!/-wx-[\w-]+\.md$/u.test(name)) continue;
+      const file = path.join(this.options.memoDirectory, name);
+      if (await this.editMedia(file, () => this.convertLegacyVideo(file))) updated++;
     }
+    return updated;
+  }
+
+  private async convertLegacyVideo(file: string): Promise<boolean> {
+    const original = await fs.readFile(file, 'utf8');
+    const [header, currentBody] = splitMemo(original);
+    const doc = parseHeader(header);
+    const meta = doc.toJS();
+    if (meta.source !== 'wechat' || !meta.wechatMsgId || meta.wxbridgeVideos?.length) return false;
+
+    const note = relativeVaultPath(this.options.vaultPath, file);
+    const downloads: Download[] = meta.wxbridgeDownloads ?? [];
+    const synced: Attachment[] = meta.attachments ?? [];
+    const videos: MemoVideo[] = [];
+    const movedTokens = new Set<string>();
+    const movedPaths = new Set<string>();
+    let body = currentBody;
+    let videoTitle: string | undefined;
+    let sourceLink: string | undefined;
+
+    for (const item of downloads) {
+      if (!item.mime?.startsWith('video/')) continue;
+      const video = await this.options.originals.videoDetails(item.token);
+      if (!video || video.info.note !== note) continue;
+      const line = new RegExp('^.* · \\[(?:下载|下载原视频)\\]\\(<https?://[^>\\s]+/files/' + item.token + '>\\)[ \\t]*$', 'mu');
+      if (!line.test(body)) continue;
+      const embedded = await this.embedVideo(video.info.id, item.token, video.file);
+      videos.push(embedded);
+      movedTokens.add(item.token);
+      videoTitle ??= video.info.title;
+      sourceLink ??= video.info.url;
+      body = body.replace(line, '');
+      const previousCover = relativeVaultPath(this.options.memoDirectory, path.join(this.options.attachmentDirectory, 'cover-' + safePart(video.info.id) + '.jpg'));
+      body = body.replace('![视频封面](<' + previousCover + '>)', '');
+    }
+
+    for (const [index, item] of synced.entries()) {
+      if (!item.managed || !item.mime?.startsWith('video/')) continue;
+      const source = await this.attachmentFile(item.path);
+      if (!source) continue;
+      const filename = path.basename(source);
+      const previous = /^original-video-([a-f0-9]{32})\.[a-z0-9]+$/iu.exec(filename);
+      const archived = /^video-([a-f0-9]{12})\.[a-z0-9]+$/iu.exec(filename);
+      const stored = previous && await this.options.originals.videoDetails(previous[1]);
+      const link = archived && parseMediaRequest(body, []);
+      const id = stored ? stored.info.id : archived?.[1] ?? safePart(String(meta.wechatMsgId)) + '-' + (index + 1);
+      const title = stored ? stored.info.title : legacyVideoHeading(body, id) || directVideoTitle(item.name || filename);
+      const info: VideoInfo = { platform: stored ? stored.info.platform : (link && link.platform) || 'wechat',
+        id, title, url: (stored && stored.info.url) || (link && link.url) || undefined, note };
+      const download = stored && previous ? { token: previous[1] } : await this.options.originals.save(source,
+        archived ? 'video:' + id : note + '/' + filename, item.name || filename, item.mime, info);
+      const extension = videoExtension(filename, item.mime);
+      const embedded = extension === path.extname(filename)
+        ? { id, token: download.token, path: item.path }
+        : await this.embedVideo(id, download.token, source);
+      videos.push(embedded);
+      movedPaths.add(item.path);
+      videoTitle ??= title;
+      sourceLink ??= info.url;
+      body = body.replace(videoEmbed({ path: item.path }), '');
+    }
+
+    if (!videos.length) return false;
+    let summary: string | undefined;
+    let transcript: string | undefined;
+    const title = videos.map(video => legacyVideoHeading(body, video.id)).find(Boolean) || videoTitle || '视频';
+    body = body.replace(/<!-- wxbridge-media:([\w-]+):start -->\s*([\s\S]*?)\s*<!-- wxbridge-media:\1:end -->/gu,
+      (_, _id: string, section: string) => {
+        const [beforeTranscript, text] = section.split(/^### 转写[^\n]*\n/mu, 2);
+        summary = /^### 摘要[ \t]*\n([\s\S]+)/mu.exec(beforeTranscript)?.[1].trim() || summary;
+        transcript = text?.trim() || transcript;
+        return '';
+      });
+
+    const paragraphs = body.trim().split(/\n[ \t]*\n/u);
+    const sourceText = paragraphs[0]?.replace(/\n#微信[ \t]*$/u, '');
+    const parsed = sourceText && parseMediaRequest(sourceText, []);
+    if (parsed?.url || /^(?:微信附件|微信视频|#微信)$/u.test(sourceText ?? '') || sourceText === title) {
+      paragraphs.shift();
+      if (sourceText) doc.set('wxbridgeSourceText', sourceText);
+    }
+    if (sourceLink || parsed?.url) doc.set('wxbridgeMediaSource', { url: sourceLink ?? parsed?.url, title: cleanVideoTitle(title) });
+    doc.set('wxbridgeVideos', videos);
+    if (movedPaths.size) doc.set('attachments', synced.filter(item => !movedPaths.has(item.path)));
+    if (movedTokens.size) doc.set('wxbridgeDownloads', downloads.filter(item => !movedTokens.has(item.token)));
+
+    body = videoBody(title, [...videos.map(videoEmbed), ...paragraphs]);
+    if (summary) body = setMediaSection(body, 'summary', '### 摘要\n\n' + summary);
+    if (transcript) body = setMediaSection(body, 'transcript', transcriptParagraph(transcript));
+    await replaceMemo(file, original, serializeHeader(doc) + '\n---\n' + body);
+    return true;
   }
 
   public async markOnDemand(messageId: string, scope: string, index: number) {
@@ -293,83 +459,31 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
   }
 
   public async migrateAttachments() {
-    const names = await fs.readdir(this.options.memoDirectory);
-    let converted = 0;
-    for (const name of names.filter(n => /-wx-[\w-]+\.md$/u.test(n))) {
-      converted += await this.convertMemo(path.join(this.options.memoDirectory, name));
-    }
+    const converted = await this.migrateVideos();
     await this.cleanupConversions();
     return converted;
   }
 
-  private async convertMemo(file: string, selected?: number) {
+  private async convertMemo(file: string, selected: number) {
     const original = await fs.readFile(file, 'utf8');
     const [header, body] = splitMemo(original);
     const doc = parseHeader(header);
     const meta = doc.toJS();
     if (meta.source !== 'wechat' || !meta.wechatMsgId || !Array.isArray(meta.attachments)) return 0;
-    let upgraded = body;
-    let upgradedLinks = 0;
-    let covers = '';
-    if (selected === undefined) {
-      const matches = new Map<string, Download>((meta.wxbridgeDownloads ?? [])
-        .filter((item: Download) => item.mime?.startsWith('video/'))
-        .map((item: Download) => [item.token, item]));
-      upgraded = body.replace(/^[^\r\n]+ · \[下载\]\(<https?:\/\/[^>\s]+\/files\/([a-f0-9]{32})>\)$/gmu, (line, token) => {
-        const item = matches.get(token);
-        if (!item) return line;
-        upgradedLinks++;
-        return this.options.originals.link(item);
-      });
-      if (upgradedLinks && matches.size === 1 && !body.includes('![视频封面]')) {
-        const token = matches.keys().next().value;
-        const originalVideo = await this.options.originals.locate(token);
-        if (originalVideo) covers += await this.cover(originalVideo.file, token);
-      }
-    }
-    const kept: Attachment[] = [];
-    const downloads: Download[] = [];
+    const item: Attachment | undefined = meta.attachments[selected - 1];
+    if (!item?.managed || typeof item.path !== 'string' || item.mime?.startsWith('video/')) return 0;
+    const filename = path.basename(item.path);
+    const receivedPrefix = path.basename(file, '.md').replace('-wx-', '-') + '-';
+    if (!filename.startsWith(receivedPrefix)) return 0;
+    const source = await this.attachmentFile(item.path);
+    if (!source) return 0;
     const note = relativeVaultPath(this.options.vaultPath, file);
-    for (const [index, item] of (meta.attachments as Attachment[]).entries()) {
-      kept.push(item);
-      if (!item.managed || typeof item.path !== 'string' || (selected && index + 1 !== selected)) continue;
-      const filename = path.basename(item.path);
-      const archived = /^video-([a-f0-9]{12})\.(?:mp4|mov|mkv|webm|m4v)$/iu.exec(filename);
-      const receivedPrefix = path.basename(file, '.md').replace('-wx-', '-') + '-';
-      if (!archived && !filename.startsWith(receivedPrefix)) continue;
-      const source = await this.attachmentFile(item.path);
-      if (!source) continue;
-      const size = (await fs.stat(source)).size;
-      const inferred = inferMime(filename);
-      const video = !!archived || item.mime?.startsWith('video/') || inferred.startsWith('video/');
-      if (selected === undefined && !video && size <= syncLimit) continue;
-      const id = archived?.[1] ?? safePart(String(meta.wechatMsgId)) + '-' + (index + 1);
-      const link = archived ? parseMediaRequest(body, []) : null;
-      const heading = archived && body.split('<!-- wxbridge-media:' + id + ':start -->')[1]?.match(/^## (.+)$/mu)?.[1];
-      const info: VideoInfo | undefined = video ? {
-        platform: archived ? link?.platform ?? 'other' : 'wechat', id, url: link?.url, title: heading || path.parse(item.name || filename).name, note,
-      } : undefined;
-      const mime = video && !item.mime?.startsWith('video/') ? inferred : item.mime || inferred;
-      const download = await this.options.originals.save(source, archived ? 'video:' + id : note + '/' + filename,
-        item.name || filename, mime, info);
-      this.options.originals.trackConversion(item.path, download.token);
-      if (video) covers += await this.cover(source, id);
-      downloads.push(download);
-      kept.pop();
-    }
-    if (!downloads.length && !upgradedLinks) return 0;
-    if (downloads.length) {
-      doc.set('attachments', kept);
-      doc.set('wxbridgeDownloads', [...(meta.wxbridgeDownloads ?? []), ...downloads]);
-    }
-    const metadata = downloads.length ? serializeHeader(doc) : header;
-    const temp = file + '.' + crypto.randomUUID() + '.tmp';
-    try {
-      await fs.writeFile(temp, metadata + '\n---\n' + upgraded.trimEnd() + covers + this.downloadLinks(downloads) + '\n', { flag: 'wx' });
-      if (await fs.readFile(file, 'utf8') !== original) throw new Error('笔记正在编辑，请重试');
-      await fs.rename(temp, file);
-    } finally { await fs.rm(temp, { force: true }); }
-    return downloads.length + upgradedLinks;
+    const download = await this.options.originals.save(source, note + '/' + filename, item.name || filename, item.mime || inferMime(filename));
+    this.options.originals.trackConversion(item.path, download.token);
+    doc.set('attachments', meta.attachments.filter((_: Attachment, index: number) => index + 1 !== selected));
+    doc.set('wxbridgeDownloads', [...(meta.wxbridgeDownloads ?? []), download]);
+    await replaceMemo(file, original, serializeHeader(doc) + '\n---\n' + body.trimEnd() + this.downloadLinks([download]) + '\n');
+    return 1;
   }
 
   private async cleanupConversions() {
@@ -414,6 +528,87 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
     // A blank first line keeps the inbound WeChat text in the Memos body.
     return `\n\n${tagged}`;
   }
+}
+
+function cleanVideoTitle(title: string): string {
+  return title.replace(/[\r\n]+/gu, ' ').trim() || '视频';
+}
+
+function directVideoTitle(name: string): string {
+  const title = path.parse(name).name;
+  return /^media-[a-f0-9-]{36}$/iu.test(title) || /^(?:video|wechat|received)?[-_\d]*$/iu.test(title) ? '微信视频' : cleanVideoTitle(title);
+}
+
+function videoExtension(name: string, mime: string): string {
+  const extension = path.extname(name).toLowerCase();
+  if (/^\.(?:mp4|mov|mkv|webm|ogv)$/u.test(extension)) return extension;
+  if (mime === 'video/webm') return '.webm';
+  if (mime === 'video/quicktime') return '.mov';
+  return '.mp4';
+}
+
+function videoEmbed(video: Omit<MemoVideo, 'id' | 'token'>): string {
+  if (video.card) {
+    const url = new URL(video.card);
+    // Fragments stay on the device. The thumbnail travels with the Markdown note.
+    url.hash = new URLSearchParams({ poster: video.poster || '', seconds: String(video.duration || 0) }).toString();
+    const src = url.href.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+    const width = video.width || 320;
+    const height = video.height || 180;
+    return '<iframe title="原位播放视频" width="' + width + '" height="' + height +
+      '" style="display:block;border:0;width:min(100%,' + width + 'px);height:auto;aspect-ratio:' + width + '/' + height +
+      '" allow="autoplay; fullscreen" allowfullscreen src="' + src + '"></iframe>';
+  }
+  if (video.watch) {
+    const name = 'wx-' + video.watch.split('/').at(-1);
+    const href = video.watch.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
+    const src = video.poster ? 'data:image/jpeg;base64,' + video.poster : 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22320%22 height=%22180%22%3E%3Crect width=%22320%22 height=%22180%22 fill=%22%23333%22/%3E%3Cpath d=%22M145 65l45 25-45 25z%22 fill=%22white%22/%3E%3C/svg%3E';
+    return '<img width="320" style="max-width:100%;max-height:240px;object-fit:contain" src="' + src + '" usemap="#' + name + '" alt="查看原视频"><map name="' + name + '"><area shape="default" href="' + href + '" target="_blank" rel="noopener" alt="查看原视频"></map>';
+  }
+  if (video.synced) return '![[' + video.path + '|320]]';
+  if (video.stream) {
+    const poster = video.poster ? ' poster="data:image/jpeg;base64,' + video.poster + '"' : '';
+    const url = video.stream.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
+    return '<video controls playsinline preload="none" width="320" style="max-width:100%;max-height:240px"' + poster + ' src="' + url + '"></video>';
+  }
+  return '![[' + video.path + ']]';
+}
+
+function videoBody(title: string, sections: string[]): string {
+  return '\n' + [cleanVideoTitle(title), ...sections.map(section => section.trim()).filter(Boolean)].join('\n\n') + '\n';
+}
+
+function splitVideoBody(body: string): [string, string] {
+  const [title, ...remaining] = body.trimStart().split('\n');
+  return [title, remaining.join('\n').trim()];
+}
+
+function splitLegacyShare(body: string): { text: string; remainder: string } | null {
+  const [first, ...rest] = body.trim().split(/\n[ \t]*\n/u);
+  const text = first.replace(/\n#微信[ \t]*$/u, '');
+  return parseMediaRequest(text, [])?.url ? { text, remainder: rest.join('\n\n') } : null;
+}
+
+function legacyVideoHeading(body: string, id: string): string | undefined {
+  return body.split('<!-- wxbridge-media:' + id + ':start -->')[1]?.trimStart().match(/^## ([^\r\n]+)/u)?.[1];
+}
+
+function setMediaSection(body: string, kind: 'summary' | 'transcript', text: string): string {
+  const start = '<!-- wxbridge-' + kind + ':start -->';
+  const end = '<!-- wxbridge-' + kind + ':end -->';
+  const block = start + '\n\n' + text.replaceAll(start, '').replaceAll(end, '') + '\n\n' + end;
+  const from = body.indexOf(start);
+  const to = body.indexOf(end, from + start.length);
+  return from >= 0 && to >= 0 ? body.slice(0, from) + block + body.slice(to + end.length) : body.trimEnd() + '\n\n' + block + '\n';
+}
+
+async function replaceMemo(path: string, original: string, next: string) {
+  const temp = path + '.' + crypto.randomUUID() + '.tmp';
+  try {
+    await fs.writeFile(temp, next, { flag: 'wx' });
+    if (await fs.readFile(path, 'utf8') !== original) throw new Error('笔记正在编辑，请重试');
+    await fs.rename(temp, path);
+  } finally { await fs.rm(temp, { force: true }); }
 }
 
 function splitMemo(document: string): [string, string] {
@@ -497,7 +692,7 @@ function inferMime(name: string): string {
     '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
     '.webp': 'image/webp', '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown',
     '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.m4v': 'video/x-m4v', '.webm': 'video/webm',
-    '.mkv': 'video/x-matroska', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4',
+    '.mkv': 'video/x-matroska', '.ogv': 'video/ogg', '.3gp': 'video/3gpp', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4',
   };
   return map[extension] ?? 'application/octet-stream';
 }

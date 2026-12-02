@@ -919,7 +919,7 @@ export class BridgeCoordinator {
   restartBridge: any;
   weiboHotSearch: WeiboHotSearchServiceLike | null;
   obsidianMemoSink: ObsidianMemoSinkLike | null;
-  obsidianMediaWorkflow: Pick<ObsidianMediaWorkflow, 'accept'> | null;
+  obsidianMediaWorkflow: (Pick<ObsidianMediaWorkflow, 'accept'> & Partial<Pick<ObsidianMediaWorkflow, 'recentVideo'>>) | null;
   wxBridgeChat: Pick<WxBridgeChat, 'handle'> | null;
 
   codexAuthManager: CodexAuthManagerLike | null;
@@ -2267,8 +2267,8 @@ export class BridgeCoordinator {
           content = '微信附件';
         }
         const refersToQuote = /这\s*(?:句|段|条)\s*(?:话|文字|消息|内容)?/u.test(content);
-        const quoteIntent = event.reference || refersToQuote ? readWechatQuoteIntent(content) : null;
-        if (quoteIntent === 'save') {
+        const quoteIntent = readWechatQuoteIntent(content);
+        if (quoteIntent === 'save' && (event.reference || refersToQuote)) {
           if (!event.reference?.text) {
             return reply('我没收到被引用的原文。请长按那句话选「引用」再发「存进 Obsidian」，或退出聊天后直接发原文。');
           }
@@ -2282,6 +2282,9 @@ export class BridgeCoordinator {
               reference: event.reference, forceTranscription: quoteIntent === 'retranscribe',
             });
             return reply(mediaReply ?? '找不到引用的视频。请引用原分享消息，或发「转写」和视频链接。');
+          }
+          if (!event.reference && !attachments.length && (quoteIntent === 'transcribe' || quoteIntent === 'retranscribe')) {
+            return reply(await this.obsidianMediaWorkflow?.recentVideo?.({ content, attachments, senderId, scopeId: event.externalScopeId, messageId, forceTranscription: quoteIntent === 'retranscribe' }) ?? '请引用要提取文字的视频或原分享消息，再发「提取文字」。');
           }
           if (!onDemand && shouldHandleMediaMessage(content, attachments)) {
             mediaReply = await this.obsidianMediaWorkflow?.accept({

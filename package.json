@@ -1,6 +1,6 @@
 {
   "name": "wxbridge",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "WxBridge connects WeChat and other chat platforms to Codex and compatible model providers.",

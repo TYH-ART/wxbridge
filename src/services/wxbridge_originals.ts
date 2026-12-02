@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
+import { videoCardPage } from './wxbridge_video_card.js';
 import { resolveFfmpegPath } from '../core/media_tool_paths.js';
 
 const run = promisify(execFile);
@@ -20,13 +21,19 @@ export interface Download {
   mime: string;
   size: number;
 }
-export const videoFolders = { douyin: '抖音', bilibili: '哔哩哔哩', youtube: 'YouTube', wechat: '微信', other: '其他' };
+export const videoFolders = { douyin: '抖音', bilibili: '哔哩哔哩', youtube: 'YouTube', vimeo: 'Vimeo',
+  dailymotion: 'Dailymotion', youku: '优酷', tiktok: 'TikTok', wechat: '微信', other: '其他' };
+export function usesVideoCover(platform?: string) {
+  return platform === 'douyin' || platform === 'bilibili' || platform === 'youtube';
+}
+
 export interface VideoInfo {
   platform: keyof typeof videoFolders;
   title: string;
   id: string;
   url?: string;
   note?: string;
+  cover?: boolean;
 }
 
 function readableName(value: string) {
@@ -62,7 +69,8 @@ export class WxBridgeOriginals {
         token TEXT PRIMARY KEY, asset TEXT NOT NULL, digest TEXT NOT NULL, name TEXT NOT NULL,
         mime TEXT NOT NULL, size INTEGER NOT NULL, videoPath TEXT, UNIQUE(asset, digest)
       );
-      CREATE TABLE IF NOT EXISTS converted (relative TEXT PRIMARY KEY, token TEXT NOT NULL)`);
+      CREATE TABLE IF NOT EXISTS converted (relative TEXT PRIMARY KEY, token TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS requested_video_sync (token TEXT PRIMARY KEY, due INTEGER NOT NULL)`);
       this.database = db;
     }
     return this.database;
@@ -110,14 +118,14 @@ export class WxBridgeOriginals {
 
   async locate(token: string) {
     if (!validToken.test(token)) return null;
-    const record = this.db.prepare('SELECT name, size, videoPath FROM originals WHERE token = ?').get(token);
+    const record = this.db.prepare('SELECT name, size, mime, videoPath FROM originals WHERE token = ?').get(token);
     if (!record) return null;
     const root = record.videoPath ? this.videos : this.directory;
     const file = path.join(root, String(record.videoPath ?? token));
     const real = await fs.realpath(file).catch(() => null);
     if (!real || !real.startsWith(await fs.realpath(root) + path.sep)) return null;
     const stat = await fs.lstat(file).catch(() => null);
-    return stat?.isFile() && stat.size === record.size ? { file, size: stat.size, name: String(record.name), video: Boolean(record.videoPath) } : null;
+    return stat?.isFile() && stat.size === record.size ? { file, size: stat.size, name: String(record.name), mime: String(record.mime), video: Boolean(record.videoPath) } : null;
   }
 
   async saveTranscript(token: string, text: string) {
@@ -142,16 +150,37 @@ export class WxBridgeOriginals {
 
   finishConversion(relative: string) { this.db.prepare('DELETE FROM converted WHERE relative = ?').run(relative); }
 
+  async videoUrl(id: string) {
+    const row = this.db.prepare('SELECT token FROM originals WHERE asset = ? ORDER BY rowid DESC LIMIT 1').get('video:' + id);
+    return row ? this.baseUrl + '/watch/' + row.token : undefined;
+  }
+
   async archivedVideo(id: string) {
     const row = this.db.prepare('SELECT token FROM originals WHERE asset = ? ORDER BY rowid DESC LIMIT 1').get('video:' + id);
     return row ? (await this.locate(String(row.token)))?.file : null;
   }
 
-  link(download: Download) {
+  async videoDetails(token: string) {
+    const item = await this.locate(token);
+    if (!item?.video) return null;
+    const info: VideoInfo | null = await fs.readFile(item.file + '.json', 'utf8')
+      .then(text => JSON.parse(text)).catch(() => null);
+    return info && { ...item, info };
+  }
+
+  async coverVideo(token: string) {
+    const item = await this.videoDetails(token);
+    if (!item) return null;
+    const { info } = item;
+    return info.note && /^[\w-]+$/u.test(info.id)
+      ? { ...item, note: info.note, id: info.id } : null;
+  }
+
+  link(download: Download, cover = false) {
     const name = download.name.replace(/[\r\n]/gu, ' ').replace(/([\\`*_[\]<>])/gu, '\\$1');
     const url = this.baseUrl;
-    if (!download.mime.startsWith('video/')) return `${name} · [下载](<${url}/files/${download.token}>)`;
-    return `**▶ 视频** · ${name} · [播放压缩版](<${url}/preview/${download.token}>) · [下载原视频](<${url}/files/${download.token}>)`;
+    if (!cover) return `${name} · [下载](<${url}/files/${download.token}>)`;
+    return `**▶ 视频** · ${name} · [查看原视频](<${url}/watch/${download.token}>) · [下载原视频](<${url}/files/${download.token}>)`;
   }
 
   private async preview(token: string, source: string) {
@@ -189,13 +218,71 @@ export class WxBridgeOriginals {
     }
   }
 
-  server() {
-    return createServer(async (req, res) => {
+  server(saveVideo?: (token: string) => Promise<boolean>) {
+    const server = createServer(async (req, res) => {
       try {
-        const route = /^\/(files|preview)\/([a-f0-9]{32})$/u.exec(req.url ?? '');
-        if (!route || !['GET', 'HEAD'].includes(req.method)) { res.writeHead(404).end(); return; }
+        const route = /^\/(files|preview|watch|original|inline|card|viewing|save)\/([a-f0-9]{32})$/u.exec(req.url ?? '');
+        if (!route || !(['save', 'viewing'].includes(route[1]) ? req.method === 'POST' : ['GET', 'HEAD'].includes(req.method))) { res.writeHead(404).end(); return; }
         const [, kind, token] = route;
-        const item = await this.locate(token);
+        if (kind === 'card') {
+          if (!await this.coverVideo(token)) { res.writeHead(404).end(); return; }
+          const nonce = randomUUID();
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store',
+            'Referrer-Policy': 'no-referrer',
+            'Content-Security-Policy': `default-src 'none'; img-src data:; media-src 'self'; connect-src 'self'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'`,
+          }).end(req.method === 'HEAD' ? undefined : videoCardPage(token, nonce));
+          return;
+        }
+        if (kind === 'save' || kind === 'viewing') {
+          if (req.headers.origin !== new URL(this.baseUrl).origin || req.headers['x-wxbridge-save'] !== '1') {
+            res.writeHead(403).end();
+            return;
+          }
+          if (kind === 'viewing') {
+            if (!saveVideo || !await this.coverVideo(token)) { res.writeHead(404).end(); return; }
+            // Publishing an attachment refreshes Memos and would interrupt active playback.
+            this.db.prepare('INSERT OR REPLACE INTO requested_video_sync VALUES (?, ?)').run(token, Date.now() + 45_000);
+            res.writeHead(204).end();
+          } else if (await saveVideo?.(token)) {
+            this.db.prepare('DELETE FROM requested_video_sync WHERE token = ?').run(token);
+            res.writeHead(204).end();
+          } else res.writeHead(404).end();
+          return;
+        }
+        const original = kind === 'original' || kind === 'inline';
+        if (kind === 'watch') {
+          if (!await this.coverVideo(token)) { res.writeHead(404).end(); return; }
+          const nonce = randomUUID();
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+            'Referrer-Policy': 'no-referrer',
+            'Content-Security-Policy': `default-src 'none'; media-src 'self'; connect-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'`,
+          }).end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>查看原视频</title>
+<video controls playsinline preload="metadata" width="100%" src="/original/${token}"></video>
+<button type="button">同步原视频</button> 播放后自动同步到其他设备。 <span role="status"></span>
+<script nonce="${nonce}">
+const video = document.querySelector('video');
+const button = document.querySelector('button');
+const status = document.querySelector('[role=status]');
+async function save() {
+  button.disabled = true;
+  status.textContent = '正在保存原视频…';
+  try {
+    const response = await fetch('/save/${token}', {method:'POST', headers:{'X-WxBridge-Save':'1'}});
+    if (!response.ok) throw Error();
+    status.textContent = '原视频已保存到笔记。';
+  } catch {
+    status.textContent = '保存失败，请重试。';
+    button.disabled = false;
+  }
+}
+video.addEventListener('playing', () => { if (!button.disabled) void save(); });
+button.addEventListener('click', save);
+${req.headers['sec-fetch-user'] === '?1' && req.headers['sec-fetch-mode'] === 'navigate' ? 'void save();' : ''}
+</script></html>`);
+          return;
+        }
+        const item = original ? await this.videoDetails(token) : await this.locate(token);
         const preview = kind === 'preview';
         if (!item || (preview && !item.video)) { res.writeHead(404).end(); return; }
         const media = preview ? await this.preview(token, item.file) : item;
@@ -206,12 +293,16 @@ export class WxBridgeOriginals {
         }
         const range = readRange(req.headers.range, media.size);
         if (range === false) { res.writeHead(416, { 'Content-Range': 'bytes */' + media.size }).end(); return; }
+        if (kind === 'inline' && req.method === 'GET' && req.headers['sec-fetch-dest'] !== 'document' &&
+          req.headers.purpose !== 'prefetch' && req.headers['sec-purpose'] !== 'prefetch') {
+          if (!await saveVideo?.(token)) { res.writeHead(503).end(); return; }
+        }
         const name = encodeURIComponent(item.name).replace(/['()*]/gu, c => '%' + c.charCodeAt(0).toString(16));
         res.writeHead(range ? 206 : 200, {
-          'Content-Type': preview ? 'video/mp4' : 'application/octet-stream',
+          'Content-Type': preview ? 'video/mp4' : original ? item.mime : 'application/octet-stream',
           'Content-Length': range ? range.end - range.start + 1 : media.size,
           ...(range ? { 'Content-Range': `bytes ${range.start}-${range.end}/${media.size}` } : {}),
-          'Content-Disposition': preview ? 'inline' : "attachment; filename*=UTF-8''" + name,
+          'Content-Disposition': preview || original ? 'inline' : "attachment; filename*=UTF-8''" + name,
           'Accept-Ranges': 'bytes',
           'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer',
         });
@@ -223,6 +314,24 @@ export class WxBridgeOriginals {
         else res.destroy();
       }
     });
+    if (saveVideo) {
+      let busy = false;
+      const timer = setInterval(async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          const due = this.db.prepare('SELECT token FROM requested_video_sync WHERE due <= ? LIMIT 1').get(Date.now());
+          if (!due) return;
+          const token = String(due.token);
+          this.db.prepare('UPDATE requested_video_sync SET due = ? WHERE token = ?').run(Date.now() + 60_000, token);
+          if (await saveVideo(token)) this.db.prepare('DELETE FROM requested_video_sync WHERE token = ?').run(token);
+        } catch (error) { console.error('[wxbridge] 视频同步待重试', error); }
+        finally { busy = false; }
+      }, 5000);
+      timer.unref();
+      server.once('close', () => clearInterval(timer));
+    }
+    return server;
   }
 }
 

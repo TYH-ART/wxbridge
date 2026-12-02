@@ -4,8 +4,18 @@ import { WxBridgeChatMemory } from './wxbridge_chat_memory.js';
 const idleTimeout = 10 * 60_000;
 const systemMessage: ChatMessage = {
   role: 'system',
-  content: '你是通过微信提供文字回答的助手。结合提供的聊天历史和用户偏好，以用户最近的更正为准。直接回答提问。你没有操作文件、下载、转写或写入笔记的能力，请勿声称执行了这些操作。',
+  content: '你是通过微信提供文字回答的助手。WxBridge 会保存这个微信聊天中的 AI 对话，并把近期对话、相关历史和已有摘要放进请求。' +
+    '回答关于先前聊天的问题时，引用实际提供的内容，以用户最近的更正为准。找不到某个细节时，只说明缺少该细节。' +
+    '聊天记忆由 WxBridge 自动保存，用户问能否记下偏好时应说明这个机制。你没有操作文件、下载、转写或写入 Obsidian 笔记的能力，请勿声称执行了这些操作。',
 };
+
+function isMemoryQuestion(text: string) {
+  const question = text.replace(/[\s，,]+/gu, '').replace(/[。！!？?]+$/u, '')
+    .replace(/^(?:请问)?(?:你|这个AI|这个助手|AI)?/iu, '');
+  return /^(?:会|能|可以|会不会|能不能)(?:把这些|把这个)?(?:记下来|记住|记得)(?:吗|么)?$/u.test(question)
+    || /^(?:有|有没有|是不是有)(?:聊天|对话|长期|跨会话)?记忆(?:功能)?(?:吗|么)?$/u.test(question)
+    || /^(?:还)?(?:记得|能记住|记不记得)(?:咱们|我们|我跟你|我和你)?(?:之前|以前|上次|刚才|刚刚|前面)的?(?:聊天|对话|聊的)(?:内容|记录|话)?(?:吗|么|不)?$/u.test(question);
+}
 
 export class WxBridgeChat {
   private readonly sessions = new Map<string, number>();
@@ -37,6 +47,15 @@ export class WxBridgeChat {
     }
     this.sessions.set(scope, now);
     try {
+      if (isMemoryQuestion(text)) {
+        const history = this.memory.context(scope, '');
+        if (!history.length) return '这个微信聊天里还没有保存的 AI 问答。接下来的对话会保存在这里，下次唤醒聊天后可以接着聊。';
+        const example = history.findLast(turn => turn.role === 'user' && !isMemoryQuestion(turn.content));
+        const question = example?.content.replace(/\s+/gu, ' ').trim();
+        return question
+          ? '记得。这个微信聊天里，你之前问过「' + question.slice(0, 100) + (question.length > 100 ? '…' : '') + '」。下次唤醒聊天后也可以接着聊。'
+          : '记得。这个微信聊天已经有保存的 AI 对话，下次唤醒聊天后也可以接着聊。';
+      }
       const config = (await this.settings.get()).chat;
       if (!config) return '聊天模型还没配置。请在 Mac 上打开 http://127.0.0.1:17862 设置模型和 API Key。';
       const digest = this.memory.digest(scope);

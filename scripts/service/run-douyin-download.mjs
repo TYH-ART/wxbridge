@@ -14,7 +14,7 @@ const lifetime = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => lifetime.abort());
 
 const origin = 'https://www.douyin.com';
-const maxBytes = 350 * 1024 * 1024;
+const maxBytes = 350 * 1024 ** 2;
 const jobId = /^[a-f0-9]{12}$/u;
 
 async function readPublicVideo(url) {

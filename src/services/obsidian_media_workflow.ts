@@ -10,16 +10,21 @@ import type { WxBridgeModelSettings } from './wxbridge_model_settings.js';
 import { ModelServiceError } from './wxbridge_provider_profiles.js';
 import { transcribeWithUpload } from './wxbridge_transcription.js';
 import { transcribeWithDoubao } from './wxbridge_doubao_transcription.js';
+import { transcriptParagraph } from './wxbridge_transcript_text.js';
 
 const run = promisify(execFile);
 const mediaTimeout = 20 * 60 * 1000;
-const maxVideoBytes = 350 * 1024 * 1024;
+const maxVideoBytes = 350 * 1024 ** 2;
 const videoExtensions = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v']);
 const jobName = /^[a-f0-9]{12}$/u;
 const extractors = {
   youtube: 'youtube,youtube:tab',
   bilibili: 'bilibili',
   douyin: 'douyin',
+  vimeo: 'vimeo',
+  dailymotion: 'dailymotion',
+  youku: 'youku',
+  tiktok: 'tiktok,vm.tiktok',
 };
 type Platform = keyof typeof extractors;
 type Action = 'archive' | 'summary' | 'transcript';
@@ -45,7 +50,9 @@ interface Job {
   manual?: { filename: string; size: number; changedAt: number };
   notice?: string;
   notifyAfter?: number;
+  returnVideo?: boolean;
   douyinRequestedAt?: number;
+  shareText?: string;
   sourceArchiveId?: string;
   sourceWechatVideo?: string;
   analysisFailed?: boolean;
@@ -72,8 +79,10 @@ interface AnalysisResult {
 interface Options {
   root: string;
   inbox: string;
-  sink: Pick<ObsidianMemoSink, 'write' | 'updateMedia'> & Partial<Pick<ObsidianMemoSink, 'findArchivedVideo' | 'findWechatVideo'>>;
+  sink: Pick<ObsidianMemoSink, 'write' | 'updateMedia'> & Partial<Pick<ObsidianMemoSink, 'findArchivedVideo' | 'findWechatVideo' | 'sourceText'>>;
   notify: (scopeId: string, message: string) => Promise<boolean>;
+  videoUrl?: (id: string) => Promise<string | undefined>;
+  sendVideo?: (scopeId: string, file: string) => Promise<boolean>;
   downloader?: string;
   douyinBrowser?: boolean;
   modelSettings?: Pick<WxBridgeModelSettings, 'get'>;
@@ -106,12 +115,24 @@ export class ObsidianMediaWorkflow {
     const supplement = /^\/补视频\s+([a-f0-9]{12})(?:\s|$)/u.exec(input.content);
     if (supplement) return this.supplement(input, supplement[1]);
 
+    const selected = /^\/?(?:转写|提取文字)\s+([0-9a-f]{12})$/iu.exec(input.content.trim());
+    if (selected) {
+      const job = await this.getJob(selected[1].toLowerCase());
+      if (!job || job.senderId !== input.senderId || job.scopeId !== input.scopeId || !job.request.url || job.request.action !== 'archive') return '没有找到这个视频任务。';
+      input = { ...input, reference: { text: job.request.url, title: job.title || '', messageId: '' } };
+    }
     const quotedLink = input.reference && [input.reference.text, input.reference.title]
       .map(text => parseMediaRequest(text, []))
       .find(parsed => parsed?.url);
-    const original = input.reference ? await this.findQuotedArchive(input, quotedLink?.url) : null;
+    let original = input.reference ? await this.findQuotedArchive(input, quotedLink?.url) : null;
     const quotedVideo = !original && !quotedLink && input.reference?.messageId && input.reference.video
       ? await this.options.sink.findWechatVideo?.(input.reference.messageId) : null;
+    if (input.reference && !original && !quotedVideo && !quotedLink) {
+      const recent = await this.recentArchives(input);
+      if (recent.length === 1) original = recent[0];
+      else if (recent.length) return '微信引用信息不足，请选要转写的视频：\n' + recent.slice(0, 4)
+        .map(job => (job.title || '视频') + '　提取文字 ' + job.id).join('\n');
+    }
     const request = input.reference
       ? (original || quotedLink || quotedVideo) && { action: 'transcript' as const, keepVideo: !original && !quotedVideo,
         url: original?.request.url ?? quotedLink?.url, platform: original?.request.platform ?? quotedLink?.platform }
@@ -127,6 +148,7 @@ export class ObsidianMediaWorkflow {
         const candidate = await this.getJob(candidateId);
         if (!candidate || candidate.senderId !== input.senderId || candidate.scopeId !== input.scopeId || candidate.analysisFailed) continue;
         if (original ? candidate.sourceArchiveId !== original.id : candidate.sourceWechatVideo !== input.reference?.messageId) continue;
+        if (candidate.request.action !== request.action) continue;
         if (candidate.remote?.profileId !== profile?.id || (input.forceTranscription && candidate.stage === 'finished')) continue;
         return candidate.stage === 'finished' ? '这条视频已有转写，已保存在原笔记。' : '这条视频正在等待或进行转写。';
       }
@@ -138,6 +160,7 @@ export class ObsidianMediaWorkflow {
       attachments: input.attachments,
       senderId: input.senderId, scopeId: input.scopeId,
       messageId: input.messageId,
+      mediaSource: request.url ? { url: request.url, platform: request.platform } : undefined,
     });
     const savedRequest = {
       action: request.action, keepVideo: request.keepVideo, url: request.url, platform: request.platform,
@@ -146,6 +169,8 @@ export class ObsidianMediaWorkflow {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     const job: Job = {
       id, note: relativePath, senderId: input.senderId, scopeId: input.scopeId,
+      returnVideo: Boolean(this.options.sendVideo && request.url && request.action === 'archive'),
+      shareText: request.url ? input.content.slice(0, 6000) : undefined,
       stage: 'queued', request: savedRequest, sourceArchiveId: original?.id,
       sourceWechatVideo: quotedVideo ? input.reference?.messageId : undefined,
       remote: profile ? { profileId: profile.id, revision: profile.revision, name: profile.name } : undefined,
@@ -158,7 +183,7 @@ export class ObsidianMediaWorkflow {
       await fs.copyFile(attachment.localPath, path.join(dir, job.input));
     }
     await this.save(job);
-    return `已收录，正在处理。任务编号 ${id}。`;
+    return request.action === 'transcript' ? `已收到，正在转写。任务编号 ${id}。` : `已收录，正在处理。任务编号 ${id}。`;
   }
 
   private async findQuotedArchive(input: MediaInput, url?: string): Promise<Job | null> {
@@ -168,18 +193,50 @@ export class ObsidianMediaWorkflow {
       const exact = await this.getJob(messageJobId(input.senderId, input.reference.messageId));
       if (matchesScope(exact)) return exact;
     }
-    if (!url) return null;
+    const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const snippets = [input.reference?.title, input.reference?.text].filter(Boolean).map(normalize);
+    if (!url && !snippets.length) return null;
+    const titleMatches: Job[] = [];
     let latest: { job: Job; date: number; available: boolean } | null = null;
     for (const id of await this.listJobIds()) {
       const candidate = await this.getJob(id);
-      if (!matchesScope(candidate) || candidate.request.url !== url) continue;
+      if (!matchesScope(candidate)) continue;
+      if (!url || candidate.request.url !== url) {
+        const title = normalize(candidate.title || '');
+        const raw = candidate.shareText ?? await this.options.sink.sourceText?.(candidate.note);
+        const share = normalize(raw || '');
+        if (share && snippets.some(snippet => snippet.length >= 12 && (share.includes(snippet) || snippet.includes(share.slice(0, 24))))) {
+          titleMatches.push(candidate);
+          continue;
+        }
+        if (title.length >= 8 && snippets.some(snippet => snippet.includes(title) ||
+          (snippet.length >= 10 && title.startsWith(snippet)) || snippet.includes(title.slice(0, 16)))) titleMatches.push(candidate);
+        continue;
+      }
+      if (candidate.request.url !== url) continue;
       const date = (await fs.stat(path.join(this.jobDir(id), 'job.json'))).mtimeMs;
       const available = candidate.stage === 'finished';
       if (!latest || (available && !latest.available) || (available === latest.available && date > latest.date)) {
         latest = { job: candidate, date, available };
       }
     }
-    return latest?.job ?? null;
+    return latest?.job ?? (titleMatches.length === 1 ? titleMatches[0] : null);
+  }
+
+  async recentVideo(input: MediaInput) {
+    const [latest] = await this.recentArchives(input);
+    return latest && this.accept({ ...input, reference: { text: latest.request.url, title: '', messageId: '' } });
+  }
+
+  private async recentArchives(input: MediaInput): Promise<Job[]> {
+    const matches: { job: Job; date: number }[] = [];
+    for (const id of await this.listJobIds()) {
+      const job = await this.getJob(id);
+      if (job?.scopeId !== input.scopeId || job.senderId !== input.senderId || job.request.action !== 'archive' || !job.request.url) continue;
+      const date = (await fs.stat(path.join(this.jobDir(id), 'job.json'))).mtimeMs;
+      if (date >= Date.now() - 15 * 60_000) matches.push({ job, date });
+    }
+    return matches.sort((a, b) => b.date - a.date).map(item => item.job);
   }
 
   private async listJobIds() {
@@ -456,9 +513,10 @@ export class ObsidianMediaWorkflow {
     }
     if (this.abort.signal.aborted) return;
     job.analysisFailed = result.failed;
+    const transcript = result.transcript && transcriptParagraph(result.transcript);
     await this.finish(job, result.status, 'finished', {
-      id: job.id, title: job.title, transcript: result.transcript, transcriptionProvider: job.remote?.name,
-    });
+      id: job.id, title: job.title, transcript,
+    }, transcript?.slice(0, 520));
   }
 
   private async resumeLocalTranscription(job: Job) {
@@ -471,15 +529,14 @@ export class ObsidianMediaWorkflow {
     const result = await readJson<AnalysisResult>(path.join(this.jobDir(job.id), 'result.json'));
     if (!result) return;
     const summary = result.summary?.trim();
-    const transcript = result.transcript?.trim();
+    const transcript = result.transcript && transcriptParagraph(result.transcript);
     const status = result.error
       ? (transcript ? '转写已保存，摘要生成失败。' : '转写或摘要未完成，请重发链接再试。')
       : job.request.action === 'summary' ? '摘要已写入 Obsidian。' : '转写已写入 Obsidian。';
     job.analysisFailed = Boolean(result.error && !transcript);
-    const preview = summary?.replace(/[#*]/gu, '').slice(0, 520);
+    const preview = (summary?.replace(/[#*]/gu, '') || transcript)?.slice(0, 520);
     await this.finish(job, status, 'finished', {
       id: job.id, title: job.title, summary, transcript,
-      transcriptionProvider: job.request.action !== 'summary' ? (job.originalTranscript ? '微信语音' : '本机 Whisper') : undefined,
     }, preview);
   }
 
@@ -503,6 +560,20 @@ export class ObsidianMediaWorkflow {
   }
 
   private async sendNotice(job: Job) {
+    if (job.returnVideo && job.stage === 'finished') {
+      const file = await this.options.sink.findArchivedVideo?.(job.id);
+      const url = await this.options.videoUrl?.(job.id);
+      const delivered = !url && file && (await fs.stat(file)).size <= 20 * 1024 ** 2 && await this.options.sendVideo?.(job.scopeId, file).catch(() => false);
+      delete job.returnVideo;
+      if (delivered) {
+        delete job.notice;
+        delete job.notifyAfter;
+        await this.save(job);
+        return;
+      }
+      job.notice = url ? '视频已归档，点这里播放：' + url : '视频已归档。打开原笔记即可播放。';
+      await this.save(job);
+    }
     const sent = await this.options.notify(job.scopeId, job.notice!).catch(() => false);
     if (sent) {
       delete job.notice;
@@ -540,10 +611,12 @@ function messageJobId(senderId: string, messageId: string) {
 }
 
 export function shouldHandleMediaMessage(content: string, attachments: InboundAttachment[]) {
+  if (/^\/?(?:转写|提取文字)\s+[0-9a-f]{12}$/iu.test(content.trim())) return true;
   if (/^\/(?:补视频|总结|转写)(?:\s|$)/u.test(content)) return true;
   const mediaRequest = parseMediaRequest(content, attachments);
   if (!mediaRequest) return false;
   const words = content.replace(/https?:\/\/\S+/gu, '').trim();
+  if (mediaRequest.url && isShareCaption(content)) return true;
   const question = /[？?]|^(?:能不能|可不可以|为什么|怎么|如何|是否|能否|请问)/u.test(words) || /(?:吗|嘛|呢)[。！!]?$/u.test(words);
   const declines = /^(?:不|不用|不要|别|无需|先不|暂不)/u.test(words);
   if (question || declines) return false;
@@ -552,14 +625,18 @@ export function shouldHandleMediaMessage(content: string, attachments: InboundAt
     || /^.{1,160}[-–—|]\s*(?:YouTube|哔哩哔哩)$/iu.test(words);
 }
 
+function isShareCaption(content: string) {
+  return /^(?:[\d.]+\s+)?复制(?:打开)?抖音|^【[^】]+】[^\r\n]*哔哩哔哩/u.test(content.trim());
+}
+
 export function parseMediaRequest(content: string, attachments: InboundAttachment[]): MediaRequest | null {
   const links = content.match(/https:\/\/[^\s<>"'，。！、；（）「」]+/gu) ?? [];
   const videoLink = links.map(link => matchVideoLink(link.replace(/[)\],.;!?]+$/u, ''))).find(Boolean);
   const voice = attachments.find(item => item.kind === 'voice');
   const intent = content.replace(/https?:\/\/[^\s<>"'，。！、；（）「」]+/gu, ' ');
-  const isPlatformShare = Boolean(videoLink && /^(?:[\d.]+\s+)?复制(?:打开)?抖音|^【[^】]+】[^\r\n]*哔哩哔哩/u.test(content));
+  const isPlatformShare = Boolean(videoLink && isShareCaption(content));
   const summarize = !isPlatformShare && /^\/总结(?=\s|$)|(?:帮我|给我|请|只要|只做|只需)\s*(?:概括|总结|提炼)|^(?:总结|概括|提炼)(?:这条|一下|\s|$)/u.test(intent.trim());
-  const transcribe = !isPlatformShare && /^(?:\/)?转写(?=\s|$)|(?:帮我|请|只做|只要|只需要|只)\s*(?:转写|转文字)|(?:音频|语音)转文字/u.test(intent.trim());
+  const transcribe = !isPlatformShare && /^(?:\/)?(?:转写|提取文字)(?=\s|$)|(?:帮我|请|只做|只要|只需要|只)\s*(?:转写|转文字)|(?:音频|语音)转文字/u.test(intent.trim());
   const action: Action = summarize ? 'summary' : transcribe || voice ? 'transcript' : 'archive';
   const keepVideo = action === 'archive'
     || (/保留视频|留下视频|视频也留|也保存视频|也下载视频/u.test(intent)
@@ -585,6 +662,16 @@ function matchVideoLink(raw: string): { url: string; platform: Platform } | null
     && ((pathname === '/watch' && /^[\w-]{11}$/u.test(searchParams.get('v') ?? ''))
     || /^\/(?:shorts|live)\/[\w-]{11}\/?$/u.test(pathname))) {
     platform = 'youtube';
+  } else if (['vimeo.com', 'www.vimeo.com', 'player.vimeo.com'].includes(hostname) && /^\/(?:video\/)?\d+\/?$/u.test(pathname)) {
+    platform = 'vimeo';
+  } else if ((['dailymotion.com', 'www.dailymotion.com'].includes(hostname) && /^\/video\/[a-z0-9]+(?:_[^/]*)?\/?$/iu.test(pathname))
+    || (hostname === 'dai.ly' && /^\/[a-z0-9]+\/?$/iu.test(pathname))) {
+    platform = 'dailymotion';
+  } else if (hostname === 'v.youku.com' && /^\/v_show\/id_[a-z0-9=+-]+\.html$/iu.test(pathname)) {
+    platform = 'youku';
+  } else if ((['www.tiktok.com', 'tiktok.com'].includes(hostname) && /^\/@[\w.-]+\/video\/\d+\/?$/u.test(pathname))
+    || (['vm.tiktok.com', 'vt.tiktok.com'].includes(hostname) && /^\/[a-z0-9]+\/?$/iu.test(pathname))) {
+    platform = 'tiktok';
   } else if (hostname === 'b23.tv' && /^\/[a-z0-9]+\/?$/iu.test(pathname)
     || ['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'].includes(hostname)
       && /^\/video\/(?:BV[a-z0-9]+|av\d+)\/?$/iu.test(pathname)) {

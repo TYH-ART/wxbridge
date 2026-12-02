@@ -380,7 +380,7 @@ export class CodexAppClient extends EventEmitter {
     clientInfo = {
       name: 'wxbridge',
       title: 'WxBridge',
-      version: '0.1.0',
+      version: '1.0.0',
     },
     spawnImpl = spawn,
     webSocketFactory = (url) => new WebSocket(url),

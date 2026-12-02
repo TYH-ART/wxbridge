@@ -23,7 +23,7 @@ For container deployment, copy `.env.example` to `.env`, adjust the host paths, 
 
 ### Video links and transcription
 
-Set `CODEXBRIDGE_MEDIA_ENABLED=1` to enable background media jobs. Plain YouTube, Bilibili and Douyin video links are recorded immediately. A successful download archives the original and creates a cover. Plain video links and video attachments do not start transcription. `/总结 <link>` saves a summary and timestamped transcript, and `/转写 <link>` saves the transcript. Add `保留视频` to either command to keep the video too. A received WeChat voice message is also transcribed. Reply to a quoted video share with `把他说的话转成文字` to transcribe its audio and update the original memo when available. Summary requests can use captions or audio.
+Set `CODEXBRIDGE_MEDIA_ENABLED=1` to enable background media jobs. Video links from supported platforms are recorded immediately. When the download completes, the original video plays directly below its title in the memo. Plain video links and video attachments need an explicit request to start transcription. `/总结 <link>` saves a summary and transcript, and `/转写 <link>` saves the transcript as a punctuated paragraph. Add `保留视频` to either command to keep the video too. A received WeChat voice message is also transcribed. Reply to a quoted video share with `把他说的话转成文字` to transcribe its audio and update the original memo when available. Summary requests can use captions or audio.
 
 If automatic download fails, the reply includes a job number. Put one finished browser download in that job's subfolder of `CODEXBRIDGE_MEDIA_INBOX_DIR`, or send `/补视频 <job-number>` with the video attached. The worker updates the original memo after the file arrives. The default inbox is `media/inbox` under the bridge state directory.
 
@@ -33,10 +33,10 @@ The container includes yt-dlp and FFmpeg. Run `node scripts/service/run-media-an
 
 ### 外置盘、附件和聊天记忆
 
-将 Compose 的 `WXBRIDGE_VIDEO_HOST_PATH`、`WXBRIDGE_AI_HOST_PATH` 和 `CODEXBRIDGE_STATE_HOST_PATH` 指向外置盘上的视频归档、AI 数据和运行状态目录。非容器运行时使用 `WXBRIDGE_VIDEO_DIR`、`WXBRIDGE_AI_DIR` 和 `CODEXBRIDGE_STATE_DIR`。视频归档按抖音、哔哩哔哩、YouTube 和微信分目录，视频旁的 JSON 保存标题、来源、笔记路径和 SHA-256，转写成功后旁边另有带时间戳的文本文件。
+将 Compose 的 `WXBRIDGE_VIDEO_HOST_PATH`、`WXBRIDGE_AI_HOST_PATH` 和 `CODEXBRIDGE_STATE_HOST_PATH` 指向外置盘上的视频归档、AI 数据和运行状态目录。非容器运行时使用 `WXBRIDGE_VIDEO_DIR`、`WXBRIDGE_AI_DIR` 和 `CODEXBRIDGE_STATE_DIR`。视频原件按平台归档，视频旁的 JSON 保存标题、来源、笔记路径和 SHA-256。后续转写保存到笔记正文，并在原件旁写入文本副本。
 
-- 解析下载和微信收到的视频原件都保存在外置盘。笔记同步带「▶ 视频」标识的封面、标题、播放和下载链接，以及明确请求后生成的转写。
-- 点「播放压缩版」时，WxBridge 在外置盘生成并缓存最长边 640 像素的 MP4，浏览器只向 Mac 请求播放所需数据。首次播放需要等待转码。点「下载原视频」则把原件交给当前设备的浏览器。自行存进 Obsidian 同步目录的文件会按同步工具的设置同步。
+- 笔记先同步小封面。点击中央箭头会在原卡片内播放并登记同步；暂停、播完或离开后，Mac 将原片写入 Vault，供 FastNoteSync 同步。
+- 旧视频笔记可运行 `node dist/src/cli.js weixin migrate-videos`，将已有视频嵌入原卡片，并将已有分段转写合并为正文段落。
 - 微信收到的非视频附件超过 20 MiB 时按需下载，正好 20 MiB 或更小的附件随笔记同步。给附件附上「按需下载」，或引用已收录的附件发「按需下载」，即可手动指定。多附件笔记可发「按需下载 2」选择当前同步附件列表里的第 2 个。
 - 把 `WXBRIDGE_DOWNLOAD_BASE_URL` 设置为其他设备可访问的 Mac 地址，例如 `http://my-mac.local:17863`。Compose 使用 `WXBRIDGE_DOWNLOAD_HOST_IP` 指定发布端口的网卡地址。下载时外置盘须挂载且 WxBridge 在线。拿到单个下载链接的设备可以取该附件。模型设置使用独立的本机端口。
 - 已有笔记可运行 `node dist/src/cli.js weixin migrate-attachments` 迁移。迁移读取微信笔记的托管附件，校验归档内容后清理已转换且无其他引用的同步副本。迁移时挂载完整 Vault 以便检查引用。早期笔记没有聊天归属标记，可在本机运行 `node dist/src/cli.js weixin on-demand "Memos/笔记名.md" 1` 手动转换第一个附件。

@@ -10,6 +10,9 @@ export function readWechatQuoteIntent(text: string): 'save' | 'transcribe' | 're
 
   const mediaAction = request
     .replace(/^(?:这(?:个|条|段)(?:视频|音频|语音)?(?:的(?:音频|语音|声音))?|(?:他|她|视频里)(?:说的话|说的|的声音|的语音))(?:帮我|给我)?/u, '');
+  if (/^(?:重新|再)?提取(?:一下)?(?:文字|文本)$/u.test(mediaAction)) {
+    return /^(?:重新|再)/u.test(mediaAction) ? 'retranscribe' : 'transcribe';
+  }
   if (/^(?:重新|再)(?:转写(?:一下|一遍|一次)?|转成文字)$/u.test(mediaAction)) return 'retranscribe';
   if (/^(?:转写(?:一下|成(?:文字|文本))?|转(?:成|为)?(?:文字|文本)|做个转写)$/u.test(mediaAction)) {
     return 'transcribe';

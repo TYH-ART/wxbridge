@@ -114,6 +114,12 @@ async function main(argv: string[] = process.argv.slice(2)) {
     process.stdout.write('已更新附件或视频链接：' + await sink.migrateAttachments() + '\n');
     return;
   }
+  if (group === 'weixin' && command === 'migrate-videos') {
+    const sink = createObsidianMemoSinkFromEnv();
+    if (!sink) throw new Error('Obsidian Memos 未启用');
+    process.stdout.write('已更新视频笔记：' + await sink.migrateVideos() + '\n');
+    return;
+  }
   if (group === 'weixin' && command === 'clear-context') {
     return runWeixinClearContext(args);
   }
@@ -229,7 +235,7 @@ async function runWeixinServe(args: string[]) {
   const codexAuthManager = createWeixinServeCodexAuthManager(stateDir);
   const originals = createOriginals(process.env, stateDir);
   const obsidianMemoSink = createObsidianMemoSinkFromEnv(process.env, originals);
-  const downloadServer = obsidianMemoSink ? originals.server() : null;
+  const downloadServer = obsidianMemoSink ? originals.server(token => obsidianMemoSink.keepOriginalVideo(token)) : null;
   const aiDirectory = path.resolve(process.env.WXBRIDGE_AI_DIR || path.join(stateDir, 'AI数据'));
   const weixin = new WeixinPlatformPlugin({ accountStore });
   const modelSettings = obsidianMemoSink ? await WxBridgeModelSettings.open(aiDirectory, path.join(stateDir, 'private', 'models.json')) : null;
@@ -243,6 +249,8 @@ async function runWeixinServe(args: string[]) {
       sink: obsidianMemoSink,
       modelSettings,
       douyinBrowser: process.env.CODEXBRIDGE_DOUYIN_BROWSER_ENABLED === '1',
+      videoUrl: id => originals.videoUrl(id),
+      sendVideo: async (externalScopeId, filePath) => (await weixin.sendMedia({ externalScopeId, filePath })).success,
       notify: async (externalScopeId, content) => (await weixin.sendText({ externalScopeId, content })).success,
     })
     : null;
