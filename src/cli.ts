@@ -376,6 +376,18 @@ async function runWeixinServe(args: string[]) {
         downloadServer.listen(downloadPort, process.env.WXBRIDGE_DOWNLOAD_BIND || '127.0.0.1', resolve);
       });
     }
+    if (obsidianMemoSink && downloadServer) {
+      let scanning = false;
+      const timer = setInterval(async () => {
+        if (scanning) return;
+        scanning = true;
+        try { await obsidianMemoSink.processVideoRequests(); }
+        catch (error) { console.error('[wxbridge] 读取视频请求失败', error); }
+        finally { scanning = false; }
+      }, 3000);
+      timer.unref();
+      downloadServer.once('close', () => clearInterval(timer));
+    }
     obsidianMediaWorkflow?.start();
     await bridgeRuntime.start();
   } finally {

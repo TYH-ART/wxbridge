@@ -35,7 +35,7 @@ The container includes yt-dlp and FFmpeg. Run `node scripts/service/run-media-an
 
 将 Compose 的 `WXBRIDGE_VIDEO_HOST_PATH`、`WXBRIDGE_AI_HOST_PATH` 和 `CODEXBRIDGE_STATE_HOST_PATH` 指向外置盘上的视频归档、AI 数据和运行状态目录。非容器运行时使用 `WXBRIDGE_VIDEO_DIR`、`WXBRIDGE_AI_DIR` 和 `CODEXBRIDGE_STATE_DIR`。视频原件按平台归档，视频旁的 JSON 保存标题、来源、笔记路径和 SHA-256。后续转写保存到笔记正文，并在原件旁写入文本副本。
 
-- 笔记先同步小封面。点击中央箭头会在原卡片内播放并登记同步；暂停、播完或离开后，Mac 将原片写入 Vault，供 FastNoteSync 同步。
+- 视频链接先同步封面和时长。在 Markdown Memos 1.0.3 或以上版本点击中央箭头，接收请求随 Vault 同步到 Mac。WxBridge 将视频登记为普通附件。超过 20 MiB 的视频同时生成 4 MiB 的校验分片，设备可通过 Vault 同步接收原片。直接从微信发送的视频默认作为附件同步。
 - 旧视频笔记可运行 `node dist/src/cli.js weixin migrate-videos`，将已有视频嵌入原卡片，并将已有分段转写合并为正文段落。
 - 微信收到的非视频附件超过 20 MiB 时按需下载，正好 20 MiB 或更小的附件随笔记同步。给附件附上「按需下载」，或引用已收录的附件发「按需下载」，即可手动指定。多附件笔记可发「按需下载 2」选择当前同步附件列表里的第 2 个。
 - 把 `WXBRIDGE_DOWNLOAD_BASE_URL` 设置为其他设备可访问的 Mac 地址，例如 `http://my-mac.local:17863`。Compose 使用 `WXBRIDGE_DOWNLOAD_HOST_IP` 指定发布端口的网卡地址。下载时外置盘须挂载且 WxBridge 在线。拿到单个下载链接的设备可以取该附件。模型设置使用独立的本机端口。

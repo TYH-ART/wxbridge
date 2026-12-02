@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
+import { parse } from 'yaml';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import test from 'node:test';
@@ -63,16 +65,16 @@ test('updating a video task keeps the original note and attachments and does not
     assert.match(note, /这是用户补充的内容/);
     assert.match(note, /视频摘要/);
     const body = note.split('\n---\n')[1];
-    assert.match(body, /^\n视频标题\n\n<iframe title="原位播放视频"/u);
+    assert.match(body, /^\n视频标题\n\n<!-- wxbridge-video:/u);
     assert.match(body, /今天，天气很好。我们出门走走，顺便买菜。/u);
     assert.doesNotMatch(body, /处理中|旧转写|### 转写|\[00:00|下载|视频封面/u);
     assert.match(note, /mime: "image\/png"/);
-    assert.equal(body.match(/<iframe title="原位播放视频"/gu)?.length, 1);
+    assert.equal(body.match(/<!-- wxbridge-video:/gu)?.length, 1);
     const archived = await sink.findArchivedVideo(update.id);
     assert.match(archived, /YouTube/u);
     assert.equal(await fs.readFile(archived, 'utf8'), 'video fixture');
     assert.equal((await fs.readFile(archived + '.transcript.txt', 'utf8')).trim(), '今天，天气很好。我们出门走走，顺便买菜。');
-    assert.match(body, /width="320"/u);
+    assert.doesNotMatch(body, /<iframe/u);
     assert.doesNotMatch(body, /<video|src="[^"]*\/original\//u);
     assert.doesNotMatch(note.split('\n---\n')[0], /mime: .*video/u);
   } finally {
@@ -146,12 +148,12 @@ test('all video sources use the title field and one original video embed', async
     const [head, body] = (await fs.readFile(path.join(vault, relativePath), 'utf8')).split('\n---\n');
     assert.doesNotMatch(head, /mime: .*video\/|wxbridgeDownloads:/u);
     assert.equal(body.trim().split('\n')[0], title);
-    assert.match(body, /<iframe title="原位播放视频".*src="http[^"]+\/card\/[a-f0-9]{32}#/u);
+    assert.match(body, /<!-- wxbridge-video:[a-f0-9]{32} -->/u);
     assert(!body.includes('original-video-'));
 
   }
   const direct = await sink.write({ content: '微信附件', messageId: 'direct', attachments: [{ kind: 'video', localPath: source }] });
-  await verify(direct.relativePath, '原始视频');
+  assert.match(await fs.readFile(path.join(vault, direct.relativePath), 'utf8'), /!\[\[Memos\/_attachments\/original-video-[a-f0-9]{32}\.mp4\|320\]\]/u);
   assert.deepEqual(await fs.readFile((await sink.findWechatVideo('direct')).file), data);
   for (const [index, platform] of (Object.keys(videoFolders) as Array<keyof typeof videoFolders>).entries()) {
     const url = 'https://youtu.be/jNQXAC9IVRw';
@@ -303,4 +305,40 @@ test('archive jobs finish without extracting audio or queuing transcription', as
   await media['tick']();
   await media['tick']();
   assert.deepEqual(deliveries, [['scope', archive]]);
+});
+
+test('a synced vault request publishes the original once, with a normal attachment and verifiable parts', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wxbridge-vault-request-'));
+  const originals = new WxBridgeOriginals(path.join(root, 'private'), 'http://offline.invalid');
+  t.after(async () => { originals.close(); await fs.rm(root, { recursive: true, force: true }); });
+  const vault = path.join(root, 'vault');
+  const sink = createObsidianMemoSinkFromEnv({ OBSIDIAN_VAULT_PATH: vault, OBSIDIAN_MEMO_DISCOVERY: 'true' }, originals)!;
+  const source = path.join(root, 'portrait.mp4');
+  await fs.writeFile(source, 'video fixture');
+  await fs.truncate(source, 21 * 1024 * 1024 + 17);
+  const note = await sink.write({ messageId: 'large-video', content: '链接', mediaSource: { url: 'https://vimeo.com/123' } });
+  await sink.updateMedia(note.relativePath, { id: 'abc012340001', title: '竖屏', video: { localPath: source, extension: '.mp4', platform: 'vimeo' } });
+  const read = async () => parse((await fs.readFile(path.join(vault, note.relativePath), 'utf8')).split('---')[1]);
+  const pending = await read(), token = pending.wxbridgeVideos[0].token;
+  assert.deepEqual(pending.attachments, []);
+  assert.deepEqual(await fs.readdir(path.join(vault, 'Memos/_attachments')), []);
+  const request = path.join(vault, 'Memos/_wxbridge_requests', token + '.md');
+  await fs.mkdir(path.dirname(request));
+  await fs.writeFile(request, '接收视频');
+  await sink.processVideoRequests();
+  await assert.rejects(fs.stat(request), { code: 'ENOENT' });
+  const kept = await read(), attachment = kept.attachments[0], parts = kept.wxbridgeVideos[0].parts;
+  assert.equal(attachment.path, kept.wxbridgeVideos[0].path);
+  assert.equal(attachment.managed, true);
+  assert.equal(attachment.mime, 'video/mp4');
+  const chunks = await Promise.all(parts.map(async (hash: string) => {
+    const bytes = await fs.readFile(path.join(vault, attachment.path + '.parts', hash + '.bin'));
+    assert(bytes.length <= 4 * 1024 * 1024);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), hash);
+    return bytes;
+  }));
+  assert.deepEqual(Buffer.concat(chunks), await fs.readFile(source));
+  await fs.writeFile(request, '接收视频');
+  await sink.processVideoRequests();
+  assert.deepEqual(await read(), kept);
 });
