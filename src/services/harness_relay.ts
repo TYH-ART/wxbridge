@@ -83,12 +83,15 @@ export class HarnessRelay {
     if (scope !== JSON.stringify([this.owner, this.owner])) return null;
     const now = this.now();
     const match = /^大肥鱼(?:[，,：:\s。！!]*)([\s\S]*)$/u.exec(text);
+    // Exact greetings only: ordinary notes such as 在公司开会 must stay notes.
+    const phrase = text.trim().replace(/[。！？!?，,~～…．.]+$/u, '').trim();
+    const greeting = /^(?:在|在吗|在嘛|在不在|还在吗|在不在呀|在吗呀|干啥呢|干嘛呢|在干嘛|在干什么|在忙吗|忙吗|你好|你好呀|嗨|嗨呀|哈喽|哈啰|早安|早上好|晚上好|hello|hi)$/iu.test(phrase);
     const active = now - this.activeAt() < 10 * minute;
-    if (/^(退出聊天|结束聊天|关闭大肥鱼)[。！!]?$/u.test(text)) {
+    if (/^(?:退出聊天|结束聊天|关闭大肥鱼|退下吧|退下|滚|拜拜|撤吧|再见|回头聊|先不聊了|不聊了|下次聊|晚安|bye|bye bye)$/iu.test(phrase)) {
       this.db.exec('DELETE FROM activation; DELETE FROM queue');
       return '已回到记笔记模式，大肥鱼已暂停主动消息。';
     }
-    if (!match && !active) return null;
+    if (!match && !greeting && !active) return null;
     if (now - this.lastPoll > 25_000) return '大肥鱼未连接，请在 Mac 上打开 DeepSeek Harness。这条消息未写入笔记。';
     const question = match ? match[1].trim() : text;
     if (question.length > 6000) return '消息太长，请拆成 6000 字以内再发。';
