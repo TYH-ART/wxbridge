@@ -1,3 +1,4 @@
+import { douyinPasscode, readTweet, savePictures, type SocialPost } from './social_post.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -18,6 +19,7 @@ const maxVideoBytes = 350 * 1024 ** 2;
 const videoExtensions = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v']);
 const jobName = /^[a-f0-9]{12}$/u;
 const extractors = {
+  x: 'twitter',
   youtube: 'youtube,youtube:tab',
   bilibili: 'bilibili',
   douyin: 'douyin',
@@ -112,6 +114,19 @@ export class ObsidianMediaWorkflow {
   }
 
   async accept(input: MediaInput): Promise<string | null> {
+    const pass = !input.reference && !input.attachments.length && douyinPasscode(input.content);
+    if (pass) {
+      // A share code is not necessarily a web link. Only accept a verified
+      // redirect to an individual Douyin work, never a homepage or search hit.
+      const resolved = await resolveShareLink('https://v.douyin.com/' + pass.code + '/', 'douyin', this.abort.signal)
+        .catch(() => null);
+      if (!resolved) {
+        await this.options.sink.write({ content: pass.title + '\n\n' + input.content,
+          scopeId: input.scopeId, senderId: input.senderId, messageId: input.messageId });
+        return '已保存标题和抖音口令，未获取原文。请在抖音打开作品，分享带网址的链接。';
+      }
+      input = { ...input, content: input.content + '\n' + resolved };
+    }
     const supplement = /^\/补视频\s+([a-f0-9]{12})(?:\s|$)/u.exec(input.content);
     if (supplement) return this.supplement(input, supplement[1]);
 
@@ -140,7 +155,7 @@ export class ObsidianMediaWorkflow {
     if (!request) return null;
     const id = messageJobId(input.senderId, input.messageId ?? randomUUID());
     const existing = await this.getJob(id);
-    if (existing) return `视频任务 ${id} 已收录。`;
+    if (existing) return `归档任务 ${id} 已收录。`;
     const profile = request.action === 'transcript' && !request.attachment?.transcriptText?.trim()
       ? (await this.options.modelSettings?.get())?.transcription : null;
     if (original || quotedVideo) {
@@ -308,6 +323,11 @@ export class ObsidianMediaWorkflow {
       return;
     }
 
+    if (job.request.platform === 'x' && job.request.action === 'archive' && !source && !archivedPath) {
+      const post = await readTweet(job.request.url, this.abort.signal).catch(() => null);
+      this.abort.signal.throwIfAborted();
+      if (post && !post.video) return this.finishPost(job, post);
+    }
     if (job.request.url && !source && !archivedPath) {
       try {
         if (await this.queueDouyinDownload(job)) return;
@@ -367,6 +387,7 @@ export class ObsidianMediaWorkflow {
   private async queueDouyinDownload(job: Job): Promise<boolean> {
     if (!this.options.douyinBrowser || job.request.platform !== 'douyin' || job.douyinRequestedAt) return false;
     const url = await resolveShareLink(job.request.url, 'douyin', this.abort.signal);
+    job.request.url = url;
     await writeJson(path.join(this.jobDir(job.id), 'douyin-request.json'), { url });
     job.stage = 'downloading-douyin';
     job.douyinRequestedAt = Date.now();
@@ -375,10 +396,21 @@ export class ObsidianMediaWorkflow {
     return true;
   }
 
+  private async finishPost(job: Job, post: SocialPost) {
+    const pictures = await savePictures(post.images, this.jobDir(job.id), this.abort.signal);
+    job.title = post.title;
+    job.returnVideo = false;
+    job.request.keepVideo = false;
+    const status = post.images.length ? '已保存图文，图片 ' + pictures.length + '/' + post.images.length + ' 张。' : '已保存标题和正文。';
+    await this.finish(job, status, 'finished', { id: job.id, title: post.title,
+      post: { text: post.text, author: post.author, pictures } });
+  }
+
   private async checkDouyinDownload(job: Job) {
     const dir = this.jobDir(job.id);
-    const result = await readJson<{ title?: string; downloaded: boolean }>(path.join(dir, 'douyin-result.json'));
+    const result = await readJson<{ title?: string; downloaded: boolean; post?: SocialPost }>(path.join(dir, 'douyin-result.json'));
     if (!result && Date.now() - job.douyinRequestedAt < 10 * 60_000) return;
+    if (result?.post) return this.finishPost(job, result.post);
     const filename = 'douyin.mp4';
     if (!result?.downloaded || !(await this.isVideoFile(path.join(dir, filename)))) {
       await this.waitForManualVideo(job);
@@ -391,6 +423,13 @@ export class ObsidianMediaWorkflow {
   }
 
   private async waitForManualVideo(job: Job) {
+    if (job.request.platform === 'x' || /\/(note|article)\//u.test(job.request.url ?? '')) {
+      job.returnVideo = false;
+      job.request.keepVideo = false;
+      await this.finish(job, '无法读取公开内容，已保留原链接。', 'finished', { id: job.id, title: '待补充的分享',
+        post: { text: job.shareText || job.request.url, pictures: [] } });
+      return;
+    }
     await this.finish(job, `自动下载未完成。将可播放的视频放入 WxBridge 收件目录的 ${job.id} 子文件夹即可补回这条笔记。`,
       'waiting-file');
   }
@@ -613,10 +652,11 @@ function messageJobId(senderId: string, messageId: string) {
 export function shouldHandleMediaMessage(content: string, attachments: InboundAttachment[]) {
   if (/^\/?(?:转写|提取文字)\s+[0-9a-f]{12}$/iu.test(content.trim())) return true;
   if (/^\/(?:补视频|总结|转写)(?:\s|$)/u.test(content)) return true;
+  if (!attachments.length && douyinPasscode(content)) return true;
   const mediaRequest = parseMediaRequest(content, attachments);
   if (!mediaRequest) return false;
   const words = content.replace(/https?:\/\/\S+/gu, '').trim();
-  if (mediaRequest.url && isShareCaption(content)) return true;
+  if (mediaRequest.url && (/长按复制打开抖音|打开抖音，即可阅读文章/u.test(content) || isShareCaption(content) || /^\s*\[.*?\]\(https:\/\/[^\s]+\)\s*$/u.test(content))) return true;
   const question = /[？?]|^(?:能不能|可不可以|为什么|怎么|如何|是否|能否|请问)/u.test(words) || /(?:吗|嘛|呢)[。！!]?$/u.test(words);
   const declines = /^(?:不|不用|不要|别|无需|先不|暂不)/u.test(words);
   if (question || declines) return false;
@@ -630,7 +670,7 @@ function isShareCaption(content: string) {
 }
 
 export function parseMediaRequest(content: string, attachments: InboundAttachment[]): MediaRequest | null {
-  const links = content.match(/https:\/\/[^\s<>"'，。！、；（）「」]+/gu) ?? [];
+  const links = content.replaceAll('\\&', '&').replaceAll('&amp;', '&').match(/https:\/\/[^\s<>"'，。！、；（）「」]+/gu) ?? [];
   const videoLink = links.map(link => matchVideoLink(link.replace(/[)\],.;!?]+$/u, ''))).find(Boolean);
   const voice = attachments.find(item => item.kind === 'voice');
   const intent = content.replace(/https?:\/\/[^\s<>"'，。！、；（）「」]+/gu, ' ');
@@ -653,14 +693,24 @@ function matchVideoLink(raw: string): { url: string; platform: Platform } | null
   } catch {
     return null;
   }
-  if (url.username || url.password || url.port || url.href.length > 2048) return null;
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || url.href.length > 2048) return null;
   const { hostname, pathname, searchParams } = url;
   let platform: Platform;
-  if (hostname === 'youtu.be' && /^\/[\w-]{11}\/?$/u.test(pathname)) {
+  if (['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'mobile.twitter.com', 'www.twitter.com'].includes(hostname)) {
+    const post = /^\/(?:(\w{1,30})\/status(?:es)?|i\/web\/status)\/(\d{1,22})(?:\/(?:photo|video)\/\d+)?\/?$/u.exec(pathname);
+    return post ? { platform: 'x', url: 'https://x.com/' + (post[1] || 'i') + '/status/' + post[2] } : null;
+  } else if ((hostname === 'player.bilibili.com' && pathname === '/player.html') ||
+    (['www.bilibili.com', 'm.bilibili.com'].includes(hostname) && pathname.startsWith('/list/'))) {
+    const id = searchParams.get('bvid') || ('av' + searchParams.get('aid'));
+    const page = searchParams.get('p') || (hostname === 'player.bilibili.com' && searchParams.get('page'));
+    if (!/^(?:BV[a-z0-9]+|av\d+)$/iu.test(id)) return null;
+    return { platform: 'bilibili', url: 'https://www.bilibili.com/video/' + id + (page && /^\d+$/u.test(page) ? '?p=' + page : '') };
+  } else if (hostname === 'youtu.be' && /^\/[\w-]{11}\/?$/u.test(pathname)) {
     platform = 'youtube';
-  } else if (['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(hostname)
+  } else if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'www.youtube-nocookie.com'].includes(hostname)
     && ((pathname === '/watch' && /^[\w-]{11}$/u.test(searchParams.get('v') ?? ''))
-    || /^\/(?:shorts|live)\/[\w-]{11}\/?$/u.test(pathname))) {
+    || /^\/(?:shorts|live|embed|v)\/[\w-]{11}\/?$/u.test(pathname))) {
+    if (/^\/(embed|v)\//u.test(pathname) || hostname === 'music.youtube.com') return { platform: 'youtube', url: 'https://www.youtube.com/watch?v=' + (pathname === '/watch' ? searchParams.get('v') : pathname.split('/')[2]) };
     platform = 'youtube';
   } else if (['vimeo.com', 'www.vimeo.com', 'player.vimeo.com'].includes(hostname) && /^\/(?:video\/)?\d+\/?$/u.test(pathname)) {
     platform = 'vimeo';
@@ -678,10 +728,12 @@ function matchVideoLink(raw: string): { url: string; platform: Platform } | null
     platform = 'bilibili';
   } else if (hostname === 'v.douyin.com' && /^\/[a-z0-9_-]+\/?$/iu.test(pathname)) {
     platform = 'douyin';
-  } else if (['www.douyin.com', 'douyin.com', 'www.iesdouyin.com', 'm.iesdouyin.com', 'iesdouyin.com'].includes(hostname)) {
-    const video = /^\/(?:share\/)?video\/(\d+)\/?$/u.exec(pathname);
-    if (!video) return null;
-    return { url: `https://www.douyin.com/video/${video[1]}`, platform: 'douyin' };
+  } else if (['www.douyin.com', 'douyin.com', 'www.iesdouyin.com', 'm.douyin.com', 'm.iesdouyin.com', 'iesdouyin.com'].includes(hostname)) {
+    const direct = /^\/(?:share\/)?(video|note|slides|article)\/(\d{1,22})\/?$/u.exec(pathname);
+    const id = direct?.[2] || [searchParams.get('modal_id'), searchParams.get('vid')].find(v => /^\d{1,22}$/u.test(v ?? ''));
+    if (!id) return null;
+    const kind = direct?.[1] === 'slides' ? 'note' : direct?.[1] || 'video';
+    return { url: 'https://www.douyin.com/' + kind + '/' + id, platform: 'douyin' };
   } else {
     return null;
   }

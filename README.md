@@ -31,6 +31,12 @@ For public Douyin videos, set `CODEXBRIDGE_DOUYIN_BROWSER_ENABLED=1` and run `no
 
 The container includes yt-dlp and FFmpeg. Run `node scripts/service/run-media-analysis.mjs <host-state-dir>/media/jobs <whisper-cli> <whisper-model>` on the host for transcription and summaries. The worker uses a local Ollama service at `127.0.0.1:11434` and the `qwen3:4b-instruct-2507-q4_K_M` model by default. Pass a different installed Ollama model as the fourth argument to change the summary model.
 
+### 微信分享归档
+
+- 直接发送抖音作品链接、带 modal_id 或 vid 的网页、B 站视频和分 P 链接、YouTube 视频和嵌入链接。抖音需要 Mac 上的 scripts/service/run-douyin-download.mjs 与容器一起升级，并启用 CODEXBRIDGE_DOUYIN_BROWSER_ENABLED=1。
+- 抖音图集和 X / Twitter 公开帖按内容归档。图文保存标题、正文、作者与来源，图片按顺序加入附件，微信回执显示成功张数。X 视频交给 yt-dlp。
+- 仅含抖音口令的分享会尝试展开为公开作品。无法展开时保留标题与分享原文，提示补发带网址的链接。私密、已删除或需要登录的内容无法保证取得全文。
+
 ### 外置盘、附件和聊天记忆
 
 将 Compose 的 `WXBRIDGE_VIDEO_HOST_PATH`、`WXBRIDGE_AI_HOST_PATH` 和 `CODEXBRIDGE_STATE_HOST_PATH` 指向外置盘上的视频归档、AI 数据和运行状态目录。非容器运行时使用 `WXBRIDGE_VIDEO_DIR`、`WXBRIDGE_AI_DIR` 和 `CODEXBRIDGE_STATE_DIR`。视频原件按平台归档，视频旁的 JSON 保存标题、来源、笔记路径和 SHA-256。后续转写保存到笔记正文，并在原件旁写入文本副本。

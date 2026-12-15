@@ -44,6 +44,7 @@ export interface ObsidianMediaUpdate {
   summary?: string;
   transcript?: string;
   status?: string;
+  post?: { text: string; author?: string; pictures: string[] };
   video?: { localPath: string; extension: string; platform?: VideoInfo['platform']; url?: string };
 }
 
@@ -326,7 +327,28 @@ export class ObsidianMemoSink implements ObsidianMemoSinkLike {
     let videos: MemoVideo[] = meta.wxbridgeVideos ?? [];
     let body = currentBody;
 
-    if (update.video) {
+    if (update.post) {
+      if (!/^[a-f0-9]{12}$/u.test(update.id)) throw Error('无效的帖子编号');
+      if (meta.wxbridgeMediaSource?.postId === update.id) return;
+      const title = cleanVideoTitle(update.title || '图文');
+      const attachments: Attachment[] = meta.attachments ?? [];
+      await fs.mkdir(this.options.attachmentDirectory, { recursive: true });
+      for (const source of update.post.pictures) {
+        const name = path.basename(source);
+        if (!/^photo-\d+\.(jpg|png|gif|webp|avif)$/u.test(name)) throw Error('图片格式无效');
+        const destination = path.join(this.options.attachmentDirectory, update.id + '-' + name);
+        await atomicCopy(source, destination);
+        const mime = 'image/' + path.extname(name).slice(1).replace(/^jpg$/u, 'jpeg');
+        attachments.push({ path: relativeVaultPath(this.options.vaultPath, destination),
+          name, mime, size: (await fs.stat(destination)).size, managed: true });
+      }
+      const text = update.post.text.trim();
+      const rest = text.startsWith(title + '\n') || text === title ? text.slice(title.length).trim() : text;
+      const addition = body.replace(/^\s*视频(?:\n|$)/u, '').trim();
+      body = '\n' + [title, rest, addition].filter(Boolean).join('\n\n') + '\n';
+      doc.set('attachments', attachments);
+      doc.set('wxbridgeMediaSource', { ...meta.wxbridgeMediaSource, postId: update.id, title, author: update.post.author || '' });
+    } else if (update.video) {
       const { localPath, extension, platform, url } = update.video;
       if (!/^[a-f0-9]{12}$/u.test(update.id) || !/^\.[a-z0-9]{1,8}$/u.test(extension)) {
         throw new Error('视频编号或格式无效');

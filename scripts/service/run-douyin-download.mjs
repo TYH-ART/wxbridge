@@ -17,9 +17,38 @@ const origin = 'https://www.douyin.com';
 const maxBytes = 350 * 1024 ** 2;
 const jobId = /^[a-f0-9]{12}$/u;
 
+// Public note pages also ship server-rendered JSON frames without a detail request.
+// Parse only data, never execute script text, and ignore neighbouring recommendations.
+async function embeddedWork(page, id) {
+  return page.evaluate(expected => {
+    function find(value) {
+      if (!value || typeof value !== 'object') return;
+      if (value.awemeId === expected && (Array.isArray(value.images) || value.desc || value.articleInfo)) return value;
+      for (const part of Object.values(value)) {
+        const hit = find(part);
+        if (hit) return hit;
+      }
+    }
+    for (const script of document.scripts) {
+      const source = script.textContent.trim();
+      if (!source.startsWith('self.__pace_f.push(') || !source.includes(expected)) continue;
+      try {
+        const payload = JSON.parse(source.slice(source.indexOf('(') + 1, source.lastIndexOf(')')))[1];
+        for (const line of payload.split('\n')) {
+          const start = line.indexOf(':') + 1;
+          if (!line.includes(expected) || !['[', '{'].includes(line[start])) continue;
+          const work = find(JSON.parse(line.slice(start)));
+          if (work) return work;
+        }
+      } catch { /* Unrelated frame. */ }
+    }
+    return null;
+  }, id);
+}
+
 async function readPublicVideo(url) {
   const video = new URL(url);
-  const id = /^\/video\/(\d+)\/?$/u.exec(video.pathname)?.[1];
+  const id = /^\/(?:video|note|article)\/(\d+)\/?$/u.exec(video.pathname)?.[1];
   if (video.origin !== origin || !id) throw new Error('Unsupported Douyin URL.');
   const browser = await chromium.launch({
     channel: 'chrome', headless: true, chromiumSandbox: true, timeout: 15_000,
@@ -36,11 +65,40 @@ async function readPublicVideo(url) {
         return candidate.ok() && request.origin === origin
           && request.pathname === '/aweme/v1/web/aweme/detail/'
           && request.searchParams.get('aweme_id') === id;
-      }, { timeout: 20_000 }),
+      }, { timeout: video.pathname.startsWith('/video/') ? 20000 : 4000 }).catch(() => null),
       page.goto(video.href, { waitUntil: 'domcontentloaded', timeout: 20_000 }),
     ]);
-    const data = (await response.json()).aweme_detail;
-    if (data?.aweme_id !== id || !data.video) throw new Error('The public page did not expose a playable video.');
+    let data = response && (await response.json().catch(() => null))?.aweme_detail;
+    if (!data) {
+      const work = await embeddedWork(page, id);
+      if (work) data = { ...work, aweme_id: work.awemeId, item_title: work.itemTitle,
+        article_info: typeof work.articleInfo === 'object' ? work.articleInfo : undefined,
+        video: { duration: work.video?.duration, play_addr: { url_list: work.video?.playAddr?.urlList } } };
+    }
+    if (data && data.aweme_id !== id) throw new Error('Unexpected work ID.');
+    const rawArticle = data?.article_info ?? data?.article;
+    const article = rawArticle && typeof rawArticle === 'object' && Object.keys(rawArticle).length ? rawArticle : null;
+    const images = (data?.images ?? data?.image_post_info?.images ?? []).map(image =>
+      (image.url_list ?? image.urlList ?? image.display_image?.url_list ?? []).filter(value => typeof value === 'string').slice(0, 4));
+    const playable = data?.video?.play_addr?.url_list?.length || data?.video?.play_addr_h264?.url_list?.length;
+    if (images.length || article || !playable) {
+      const dom = await page.evaluate(expected => {
+        const url = new URL(location.href);
+        if (url.origin !== 'https://www.douyin.com' || !url.pathname.endsWith('/' + expected)) return null;
+        const root = document.querySelector('[data-e2e="article-content"], article[itemprop="articleBody"]');
+        if (!root || /扫码登录|验证码登录/u.test(root.innerText)) return null;
+        return { text: root.innerText, title: root.querySelector('h1')?.innerText,
+          images: [...root.querySelectorAll('img')].map(img => img.currentSrc || img.src).filter(Boolean) };
+      }, id);
+      const clean = value => typeof value === 'string' ? value.trim() : '';
+      const desc = clean(data?.desc);
+      const text = (clean(article?.text) || clean(article?.content) || clean(dom?.text) || desc).slice(0, 100000);
+      if (!images.length && dom) images.push(...dom.images.map(src => [src]));
+      if (!text && !images.length && !data?.item_title) throw new Error('No public content found.');
+      const title = (clean(article?.title) || clean(data?.item_title) || clean(dom?.title)
+        || text.split('\n')[0].slice(0, 100) || '抖音图集').slice(0, 250);
+      return { post: { title, text, images, author: clean(data?.author?.nickname) } };
+    }
     if (Number(data.video.duration) > 2 * 60 * 60 * 1000) throw new Error('Video exceeds the duration limit.');
     const userAgent = await page.evaluate(() => navigator.userAgent);
     const urls = [...new Set([
@@ -134,8 +192,9 @@ async function processJob(dir) {
   let result;
   try {
     const video = await readPublicVideo(request.url);
+    if (video.post) result = { downloaded: false, post: video.post };
     let lastError;
-    for (const source of video.urls) {
+    for (const source of video.urls ?? []) {
       try {
         await fetchVideo(source, video.userAgent, path.join(dir, 'douyin.mp4'));
         result = { downloaded: true, title: video.title };

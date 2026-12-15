@@ -21,7 +21,7 @@ export interface Download {
   mime: string;
   size: number;
 }
-export const videoFolders = { douyin: '抖音', bilibili: '哔哩哔哩', youtube: 'YouTube', vimeo: 'Vimeo',
+export const videoFolders = { x: 'X', douyin: '抖音', bilibili: '哔哩哔哩', youtube: 'YouTube', vimeo: 'Vimeo',
   dailymotion: 'Dailymotion', youku: '优酷', tiktok: 'TikTok', wechat: '微信', other: '其他' };
 export function usesVideoCover(platform?: string) {
   return platform === 'douyin' || platform === 'bilibili' || platform === 'youtube';
