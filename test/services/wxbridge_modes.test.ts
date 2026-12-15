@@ -6,7 +6,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createCodexBridgeRuntime } from '../../src/runtime/bootstrap.js';
-import { WxBridgeChat } from '../../src/services/wxbridge_chat.js';
 import { completeChat, listChatModels, ModelServiceError, WxBridgeModelSettings } from '../../src/services/wxbridge_model_settings.js';
 import { ObsidianMediaWorkflow } from '../../src/services/obsidian_media_workflow.js';
 import { createObsidianMemoSinkFromEnv } from '../../src/services/obsidian_memo_sink.js';
@@ -19,12 +18,13 @@ test('wake, quoted save, API failure and ten-minute timeout coexist with archive
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const sink = createObsidianMemoSinkFromEnv({ OBSIDIAN_VAULT_PATH: path.join(root, 'vault'), CODEXBRIDGE_STATE_DIR: path.join(root, 'state'), OBSIDIAN_MEMO_ALLOWED_SENDERS: 'me' });
   let now = 0;
-  const chat = new WxBridgeChat({ get: async () => ({
-    chat: { provider: 'doubao', model: 'test-model', apiKey: 'fake-key', revision: 'test' },
-  }) }, () => now, async (_config, messages) => {
-    if (messages.at(-1).content === '失效') throw new ModelServiceError('聊天 API Key 无效');
-    return `答复 ${messages.at(-1).content}`;
-  });
+  let started = -Infinity;
+  const chat = { async handle(_scope: string, text: string) {
+    if (text === '大肥鱼') { started = now; return '聊天模式已开启'; }
+    if (now - started >= 600_000) return null;
+    if (text === '失效') return '聊天 API Key 无效';
+    return '答复 ' + text;
+  } };
   const mediaCalls = [];
   const { services: { bridgeCoordinator } } = createCodexBridgeRuntime({
     obsidianMemoSink: sink,
@@ -45,7 +45,7 @@ test('wake, quoted save, API failure and ten-minute timeout coexist with archive
   const link = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
   assert.equal(await send('今天开会'), '✅ 已保存');
   assert.equal(await send('别下载 ' + link), '✅ 已保存');
-  assert.match(await send('豆包'), /聊天模式已开启/);
+  assert.match(await send('大肥鱼'), /聊天模式已开启/);
   assert.equal(await send('这里怎么设置？'), '答复 这里怎么设置？');
   assert.equal(await send('存到 Obsidian 里', { messageId: 'original', text: '到期续保', title: '' }), '✅ 已保存');
   const screenshotRequest = '给我讲这句话存进obsidian行吗';
@@ -267,74 +267,4 @@ test('custom Anthropic providers discover models and use Messages with the confi
   }, [{ role: 'system', content: 'system' }, { role: 'user', content: '测试' }], fetcher);
   assert.equal(result, 'OK');
   assert.deepEqual(calls, ['/v1/models', '/v1/messages']);
-});
-
-test('chat remembers across vendors, restart and idle sessions, with scoped long-term recall', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wxbridge-memory-'));
-  const { WxBridgeChatMemory } = await import('../../src/services/wxbridge_chat_memory.js');
-  let provider: 'doubao' | 'deepseek' = 'doubao';
-  let last = '';
-  const settings = { get: async () => ({ chat: { provider, model: 'mock', revision: provider, apiKey: 'test' } }) };
-  const filename = path.join(root, 'chat.sqlite');
-  let memory = new WxBridgeChatMemory(filename);
-  t.after(async () => {
-    memory.close();
-    await fs.rm(root, { recursive: true, force: true });
-  });
-  const makeChat = () => new WxBridgeChat(settings, Date.now, async (cfg, messages) => {
-    if (messages[0].content.startsWith('更新一份')) return '用户偏好乌龙茶';
-    last = JSON.stringify(messages);
-    return cfg.provider + '答复';
-  }, memory);
-  let chat = makeChat();
-  await chat.handle('a', '豆包');
-  await chat.handle('a', '我爱喝乌龙茶', '1');
-  provider = 'deepseek';
-  assert.equal(await chat.handle('a', '记得我喝什么吗？', '2'), 'deepseek答复');
-  assert.match(last, /乌龙茶/u);
-  for (let i = 0; i < 15; i++) await chat.handle('a', '今天的日程 ' + i);
-  await chat.handle('a', '退出聊天');
-  memory.close();
-  memory = new WxBridgeChatMemory(filename);
-  chat = makeChat();
-  assert.equal(await chat.handle('a', '普通笔记'), null);
-  await chat.handle('a', '豆包');
-  await chat.handle('a', '我通常喝什么？');
-  assert.match(last, /用户偏好乌龙茶/u);
-  assert.equal(await chat.handle('a', '我爱喝乌龙茶', '1'), 'doubao答复');
-  await chat.handle('b', '豆包');
-  await chat.handle('b', '我通常喝什么？');
-  assert.doesNotMatch(last, /乌龙茶/u);
-});
-
-test('memory questions get a local answer from the current chat and specific follow-ups send the history', async t => {
-  const { WxBridgeChatMemory } = await import('../../src/services/wxbridge_chat_memory.js');
-  const memory = new WxBridgeChatMemory();
-  t.after(() => memory.close());
-  const probe = '你记得之前的聊天内容吗';
-  memory.record('chat', 'model', '你是啥模型', '我是 DeepSeek。');
-  memory.record('chat', 'old-probe', probe, '我看不到之前的聊天记录。');
-  const settings = { get: async () => ({ chat: { provider: 'deepseek' as const, model: 'test', apiKey: 'test', revision: 'test' } }) };
-  const payloads = [];
-  const chat = new WxBridgeChat(settings, Date.now, (config, messages) => completeChat(config, messages, async (_url, init) => {
-    payloads.push(JSON.parse(String(init.body)));
-    return Response.json({ choices: [{ message: { content: 'DeepSeek。' } }] });
-  }), memory);
-
-  assert.equal(await chat.handle('chat', probe), null);
-  await chat.handle('chat', '豆包');
-  await chat.handle('other-chat', '豆包');
-  assert.match(await chat.handle('chat', probe + '？', 'new-probe'), /记得。.*你是啥模型/u);
-  assert.match(await chat.handle('other-chat', '你有记忆吗？'), /还没有保存的 AI 问答/u);
-  assert.match(await chat.handle('chat', '你会记下来吗'), /你是啥模型/u);
-  assert.equal(payloads.length, 0);
-
-  assert.equal(await chat.handle('chat', '你刚才说自己是什么模型？'), 'DeepSeek。');
-  assert.equal(payloads.length, 1);
-  assert.match(payloads[0].messages[0].content, /WxBridge 会保存这个微信聊天/u);
-  assert.deepEqual(payloads[0].messages.slice(1, 3), [
-    { role: 'user', content: '你是啥模型' },
-    { role: 'assistant', content: '我是 DeepSeek。' },
-  ]);
-  assert.equal(memory.previous('chat', 'new-probe'), undefined);
 });

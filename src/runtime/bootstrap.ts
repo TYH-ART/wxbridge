@@ -41,7 +41,7 @@ interface RuntimeRepositories {
   missionControl?: MissionRepository | null;
 }
 
-import type { WxBridgeChat } from '../services/wxbridge_chat.js';
+import type { HarnessRelay } from '../services/harness_relay.js';
 
 interface CreateCodexBridgeRuntimeOptions {
   platformPlugins?: any[];
@@ -61,7 +61,7 @@ interface CreateCodexBridgeRuntimeOptions {
   weiboHotSearch?: any;
   obsidianMemoSink?: ObsidianMemoSinkLike | null;
   obsidianMediaWorkflow?: Pick<ObsidianMediaWorkflow, 'accept'> | null;
-  wxBridgeChat?: Pick<WxBridgeChat, 'handle'> | null;
+  wxBridgeChat?: Pick<HarnessRelay, 'handle'> | null;
 }
 
 export function createCodexBridgeRuntime({

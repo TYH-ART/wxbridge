@@ -17,7 +17,7 @@ WxBridge is a Codex-centered gateway for connecting WeChat and other chat platfo
 
 ## Obsidian Memos
 
-In Obsidian mode, plain WeChat messages go directly to the Vault. Reply to a quoted message with `帮我记一下` to save the quoted text. Send `豆包` to start text chat and `退出聊天` to return to notes immediately. Chat also ends after 10 minutes without a chat message. WxBridge applies the attachment rules below. Configure `OBSIDIAN_VAULT_PATH`, `OBSIDIAN_MEMOS_DIR`, `OBSIDIAN_MEMOS_ATTACHMENTS_DIR`, and either `OBSIDIAN_MEMO_ALLOWED_SENDERS` or temporary `OBSIDIAN_MEMO_DISCOVERY=true`.
+In Obsidian mode, plain WeChat messages go directly to the Vault. Reply to a quoted message with `帮我记一下` to save the quoted text. With the local Harness relay configured, send 大肥鱼 to start text chat and `退出聊天` to return to notes immediately. Chat also ends after 10 minutes without a chat message. WxBridge applies the attachment rules below. Configure `OBSIDIAN_VAULT_PATH`, `OBSIDIAN_MEMOS_DIR`, `OBSIDIAN_MEMOS_ATTACHMENTS_DIR`, and either `OBSIDIAN_MEMO_ALLOWED_SENDERS` or temporary `OBSIDIAN_MEMO_DISCOVERY=true`.
 
 For container deployment, copy `.env.example` to `.env`, adjust the host paths, run `docker compose build`, complete `weixin login` once with the shared state directory, then run `docker compose up -d`.
 
@@ -40,13 +40,13 @@ The container includes yt-dlp and FFmpeg. Run `node scripts/service/run-media-an
 - 微信收到的非视频附件超过 20 MiB 时按需下载，正好 20 MiB 或更小的附件随笔记同步。给附件附上「按需下载」，或引用已收录的附件发「按需下载」，即可手动指定。多附件笔记可发「按需下载 2」选择当前同步附件列表里的第 2 个。
 - 把 `WXBRIDGE_DOWNLOAD_BASE_URL` 设置为其他设备可访问的 Mac 地址，例如 `http://my-mac.local:17863`。Compose 使用 `WXBRIDGE_DOWNLOAD_HOST_IP` 指定发布端口的网卡地址。下载时外置盘须挂载且 WxBridge 在线。拿到单个下载链接的设备可以取该附件。模型设置使用独立的本机端口。
 - 已有笔记可运行 `node dist/src/cli.js weixin migrate-attachments` 迁移。迁移读取微信笔记的托管附件，校验归档内容后清理已转换且无其他引用的同步副本。迁移时挂载完整 Vault 以便检查引用。早期笔记没有聊天归属标记，可在本机运行 `node dist/src/cli.js weixin on-demand "Memos/笔记名.md" 1` 手动转换第一个附件。
-- 「豆包」唤醒聊天，退出或超时后恢复记笔记。AI 数据目录内的 `聊天记忆/chat.sqlite` 按微信会话和发送者保存成功的问答。每次调用选用的厂商时带上近期对话、相关旧问答和逐步更新的偏好摘要。服务重启后重新唤醒即可续聊。摘要由当前聊天模型生成，也会使用该厂商的额度。
+- [大肥鱼本机接入说明](docs/harness.md)。微信聊天由 DeepSeek Harness 处理。发送「大肥鱼」进入聊天，发送「退出聊天」恢复记笔记并暂停主动消息。
 
 ### Local model settings
 
 Start the settings page with `CODEXBRIDGE_SETTINGS_ENABLED=1` and open http://127.0.0.1:17862 on the Mac. Inside a container set `CODEXBRIDGE_SETTINGS_BIND=container` and publish `127.0.0.1:17862:17862`. Model credentials are stored in `模型设置/models.json` inside the AI data folder with owner-only permissions on macOS and Linux. On first start the service imports existing settings from `private/models.json`. Saving a tested setting applies to subsequent requests without restarting the container.
 
-Chat and video transcription each have their own saved providers and active selection. Add a preset or a custom provider, fill in its API key, and choose a model manually or fetch its model list. Custom chat providers support OpenAI Chat Completions or Anthropic Messages. Custom transcription providers use OpenAI-compatible audio transcriptions. Test and save, then enable the provider from its module list.
+Configure chat in the DeepSeek Harness desktop app. The WXbridge settings page manages video transcription. Add a preset or custom provider, test it and enable it. Custom transcription providers use OpenAI-compatible audio transcriptions.
 
 Video transcription starts with local Whisper. DeepSeek and OpenAI accept uploaded audio directly. Doubao Recording File Recognition 2.0 Standard needs a private TOS bucket. Configure the bucket inside the Doubao preset and grant the storage credential read, write and delete access to the `wxbridge-asr/` prefix. Configure a lifecycle rule for that prefix to clean up interrupted uploads. Keep the local worker running to use the Whisper preset.
 

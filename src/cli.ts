@@ -23,8 +23,7 @@ import { downloadPort } from './services/wxbridge_originals.js';
 import { createOriginals, createObsidianMemoSinkFromEnv } from './services/obsidian_memo_sink.js';
 import { ObsidianMediaWorkflow } from './services/obsidian_media_workflow.js';
 import { WxBridgeModelSettings } from './services/wxbridge_model_settings.js';
-import { WxBridgeChatMemory } from './services/wxbridge_chat_memory.js';
-import { WxBridgeChat } from './services/wxbridge_chat.js';
+import { HarnessRelay } from './services/harness_relay.js';
 import { createWxBridgeSettingsServer, wxBridgeSettingsPort } from './services/wxbridge_settings_server.js';
 
 const CLI_FILE = fileURLToPath(import.meta.url);
@@ -239,7 +238,11 @@ async function runWeixinServe(args: string[]) {
   const aiDirectory = path.resolve(process.env.WXBRIDGE_AI_DIR || path.join(stateDir, 'AI数据'));
   const weixin = new WeixinPlatformPlugin({ accountStore });
   const modelSettings = obsidianMemoSink ? await WxBridgeModelSettings.open(aiDirectory, path.join(stateDir, 'private', 'models.json')) : null;
-  const wxBridgeChat = modelSettings ? new WxBridgeChat(modelSettings, Date.now, undefined, new WxBridgeChatMemory(path.join(aiDirectory, '聊天记忆', 'chat.sqlite'))) : null;
+  const relayKey = process.env.WXBRIDGE_HARNESS_KEY?.trim();
+  const wxBridgeChat = obsidianMemoSink && relayKey ? new HarnessRelay(
+    process.env.OBSIDIAN_MEMO_ALLOWED_SENDERS?.trim() ?? '', relayKey, path.join(aiDirectory, 'harness.sqlite'),
+    async (externalScopeId, content) => (await weixin.sendText({ externalScopeId, content })).success,
+  ) : null;
   const settingsServer = modelSettings && process.env.CODEXBRIDGE_SETTINGS_ENABLED === '1'
     ? createWxBridgeSettingsServer(modelSettings) : null;
   const obsidianMediaWorkflow = obsidianMemoSink && process.env.CODEXBRIDGE_MEDIA_ENABLED === '1'
@@ -333,6 +336,7 @@ async function runWeixinServe(args: string[]) {
     stopped = true;
     process.stdout.write(`${i18n.t('cli.serve.stopping', { signal })}\n`);
     try {
+      wxBridgeChat?.stop();
       downloadServer?.close();
       downloadServer?.closeAllConnections();
       settingsServer?.close();
@@ -388,9 +392,15 @@ async function runWeixinServe(args: string[]) {
       timer.unref();
       downloadServer.once('close', () => clearInterval(timer));
     }
+    if (wxBridgeChat) {
+      const server = wxBridgeChat.server;
+      server.on('error', () => console.error('[wxbridge] 大肥鱼本地端口不可用，请检查 17864。'));
+      server.listen(17864, process.env.WXBRIDGE_HARNESS_BIND === 'container' ? '0.0.0.0' : '127.0.0.1');
+    }
     obsidianMediaWorkflow?.start();
     await bridgeRuntime.start();
   } finally {
+    wxBridgeChat?.stop();
     downloadServer?.close();
     downloadServer?.closeAllConnections();
     settingsServer?.close();

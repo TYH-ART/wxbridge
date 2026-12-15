@@ -85,7 +85,7 @@ import type {
 import type { InboundAttachment, InboundTextEvent } from '../types/platform.js';
 import type { ObsidianMemoSinkLike, ObsidianMemoType } from '../services/obsidian_memo_sink.js';
 import { shouldHandleMediaMessage, type ObsidianMediaWorkflow } from '../services/obsidian_media_workflow.js';
-import type { WxBridgeChat } from '../services/wxbridge_chat.js';
+import type { HarnessRelay } from '../services/harness_relay.js';
 import { readWechatQuoteIntent } from '../services/wxbridge_quote_intent.js';
 import type {
   ProviderAppInfo,
@@ -920,7 +920,7 @@ export class BridgeCoordinator {
   weiboHotSearch: WeiboHotSearchServiceLike | null;
   obsidianMemoSink: ObsidianMemoSinkLike | null;
   obsidianMediaWorkflow: (Pick<ObsidianMediaWorkflow, 'accept'> & Partial<Pick<ObsidianMediaWorkflow, 'recentVideo'>>) | null;
-  wxBridgeChat: Pick<WxBridgeChat, 'handle'> | null;
+  wxBridgeChat: Pick<HarnessRelay, 'handle'> | null;
 
   codexAuthManager: CodexAuthManagerLike | null;
   codexInstructionsManager: CodexInstructionsManagerLike;
@@ -2293,6 +2293,7 @@ export class BridgeCoordinator {
           }
           if (!mediaReply && attachments.length === 0 && content) {
             const chatReply = await this.wxBridgeChat?.handle(JSON.stringify([event.externalScopeId, senderId]), content, messageId);
+            if (chatReply === '') return messageResponse([], this.buildScopedSessionMeta(event));
             if (chatReply) return reply(chatReply);
           }
         }

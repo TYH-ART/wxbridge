@@ -102,11 +102,10 @@ details p { color:var(--muted); font-size:12px; margin:8px 0; }
 </div></header>
 <div class="layout">
   <aside><nav class="nav" aria-label="功能">
-    <button type="button" data-module="chat" aria-current="page"><svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 10h8M8 13h5"/></svg>微信聊天</button>
-    <button type="button" data-module="transcription"><svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="M3 10v4m4-7v10m5-14v18m5-14v10m4-7v4"/></svg>视频转写</button>
+    <button type="button" data-module="transcription" aria-current="page"><svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="M3 10v4m4-7v10m5-14v18m5-14v10m4-7v4"/></svg>视频转写</button>
   </nav></aside>
   <main>
-    <div class="head"><div><h1 id="title">微信聊天</h1><p id="description">在微信发「豆包」后，使用当前启用的聊天模型。</p></div><button id="add" class="primary" type="button" disabled>＋ 添加厂商</button></div>
+    <div class="head"><div><h1 id="title">视频转写</h1><p id="description">微信聊天模型请在 DeepSeek Harness 中配置。</p></div><button id="add" class="primary" type="button" disabled>＋ 添加厂商</button></div>
     <div id="profiles" class="providers" aria-label="已保存的厂商"><p class="empty">正在读取厂商配置…</p></div>
     <p id="page-feedback" class="feedback" role="status"></p>
   </main>
@@ -151,11 +150,10 @@ const byId = id => document.getElementById(id);
 const field = name => byId('editor').elements.namedItem(name);
 const tabs = [...document.querySelectorAll('[data-module]')];
 const modules = {
-  chat: { title: '微信聊天', description: '在微信发「豆包」后，使用当前启用的聊天模型。' },
   transcription: { title: '视频转写', description: '本机 Whisper 直接可用。云端转写可添加厂商，DeepSeek 只填 API Key。' },
 };
 const marks = { doubao: '豆', deepseek: 'DS', qwen: 'Q', openai: 'OA', custom: 'API', local: 'W' };
-let settings, editor, current = 'chat', editing = false, pageBusy = false;
+let settings, editor, current = 'transcription', editing = false, pageBusy = false;
 const text = (tag, value, css) => {
   const el = document.createElement(tag);
   el.textContent = value;
