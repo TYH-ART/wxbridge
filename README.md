@@ -2,9 +2,9 @@
 
 客服微信：16773345788
 
-# WxBridge
+# OBbridge
 
-WxBridge is a Codex-centered gateway for connecting WeChat and other chat platforms to one shared Codex engine, while switching backend provider profiles inside Codex when needed.
+OBbridge is a Codex-centered gateway for connecting WeChat and other chat platforms to one shared Codex engine, while switching backend provider profiles inside Codex when needed.
 
 ## Current Direction
 
@@ -17,7 +17,11 @@ WxBridge is a Codex-centered gateway for connecting WeChat and other chat platfo
 
 ## Obsidian Memos
 
-In Obsidian mode, plain WeChat messages go directly to the Vault. Reply to a quoted message with `帮我记一下` to save the quoted text. With the local Harness relay configured, send 大肥鱼 to start text chat and `退出聊天` to return to notes immediately. Chat also ends after 10 minutes without a chat message. WxBridge applies the attachment rules below. Configure `OBSIDIAN_VAULT_PATH`, `OBSIDIAN_MEMOS_DIR`, `OBSIDIAN_MEMOS_ATTACHMENTS_DIR`, and either `OBSIDIAN_MEMO_ALLOWED_SENDERS` or temporary `OBSIDIAN_MEMO_DISCOVERY=true`.
+**[MemoLeaf](https://github.com/TYH-ART/markdown-memos)** is the Obsidian companion for this service. [Install MemoLeaf](https://obsidian.md/plugins?id=markdown-memos) · [Deployment guide](https://github.com/TYH-ART/markdown-memos/blob/main/docs/OBbridge.md)
+
+OBbridge saves WeChat messages, photos, and videos to a local copy of your vault on the server. Sync that vault with your phone or computer to browse and edit the notes in MemoLeaf. Existing deployments keep the `wxbridge` service name and `WXBRIDGE_*` environment variables.
+
+In Obsidian mode, plain WeChat messages go directly to the Vault. Reply to a quoted message with `帮我记一下` to save the quoted text. With the local Harness relay configured, send 大肥鱼 to start text chat and `退出聊天` to return to notes immediately. Chat also ends after 10 minutes without a chat message. OBbridge applies the attachment rules below. Configure `OBSIDIAN_VAULT_PATH`, `OBSIDIAN_MEMOS_DIR`, `OBSIDIAN_MEMOS_ATTACHMENTS_DIR`, and either `OBSIDIAN_MEMO_ALLOWED_SENDERS` or temporary `OBSIDIAN_MEMO_DISCOVERY=true`.
 
 For container deployment, copy `.env.example` to `.env`, adjust the host paths, run `docker compose build`, complete `weixin login` once with the shared state directory, then run `docker compose up -d`.
 
@@ -41,10 +45,10 @@ The container includes yt-dlp and FFmpeg. Run `node scripts/service/run-media-an
 
 将 Compose 的 `WXBRIDGE_VIDEO_HOST_PATH`、`WXBRIDGE_AI_HOST_PATH` 和 `CODEXBRIDGE_STATE_HOST_PATH` 指向外置盘上的视频归档、AI 数据和运行状态目录。非容器运行时使用 `WXBRIDGE_VIDEO_DIR`、`WXBRIDGE_AI_DIR` 和 `CODEXBRIDGE_STATE_DIR`。视频原件按平台归档，视频旁的 JSON 保存标题、来源、笔记路径和 SHA-256。后续转写保存到笔记正文，并在原件旁写入文本副本。
 
-- 视频链接先同步封面和时长。在 Markdown Memos 1.0.3 或以上版本点击中央箭头，接收请求随 Vault 同步到 Mac。WxBridge 将视频登记为普通附件。超过 20 MiB 的视频同时生成 4 MiB 的校验分片，设备可通过 Vault 同步接收原片。直接从微信发送的视频默认作为附件同步。
+- 视频链接先同步封面和时长。在 MemoLeaf (formerly Markdown Memos) 1.0.3 或以上版本点击中央箭头，接收请求随 Vault 同步到 Mac。OBbridge 将视频登记为普通附件。超过 20 MiB 的视频同时生成 4 MiB 的校验分片，设备可通过 Vault 同步接收原片。直接从微信发送的视频默认作为附件同步。
 - 旧视频笔记可运行 `node dist/src/cli.js weixin migrate-videos`，将已有视频嵌入原卡片，并将已有分段转写合并为正文段落。
 - 微信收到的非视频附件超过 20 MiB 时按需下载，正好 20 MiB 或更小的附件随笔记同步。给附件附上「按需下载」，或引用已收录的附件发「按需下载」，即可手动指定。多附件笔记可发「按需下载 2」选择当前同步附件列表里的第 2 个。
-- 把 `WXBRIDGE_DOWNLOAD_BASE_URL` 设置为其他设备可访问的 Mac 地址，例如 `http://my-mac.local:17863`。Compose 使用 `WXBRIDGE_DOWNLOAD_HOST_IP` 指定发布端口的网卡地址。下载时外置盘须挂载且 WxBridge 在线。拿到单个下载链接的设备可以取该附件。模型设置使用独立的本机端口。
+- 把 `WXBRIDGE_DOWNLOAD_BASE_URL` 设置为其他设备可访问的 Mac 地址，例如 `http://my-mac.local:17863`。Compose 使用 `WXBRIDGE_DOWNLOAD_HOST_IP` 指定发布端口的网卡地址。下载时外置盘须挂载且 OBbridge 在线。拿到单个下载链接的设备可以取该附件。模型设置使用独立的本机端口。
 - 已有笔记可运行 `node dist/src/cli.js weixin migrate-attachments` 迁移。迁移读取微信笔记的托管附件，校验归档内容后清理已转换且无其他引用的同步副本。迁移时挂载完整 Vault 以便检查引用。早期笔记没有聊天归属标记，可在本机运行 `node dist/src/cli.js weixin on-demand "Memos/笔记名.md" 1` 手动转换第一个附件。
 - [大肥鱼本机接入说明](docs/harness.md)。微信聊天由 DeepSeek Harness 处理。发送「大肥鱼」进入聊天，发送「退出聊天」恢复记笔记并暂停主动消息。
 
@@ -52,7 +56,7 @@ The container includes yt-dlp and FFmpeg. Run `node scripts/service/run-media-an
 
 Start the settings page with `CODEXBRIDGE_SETTINGS_ENABLED=1` and open http://127.0.0.1:17862 on the Mac. Inside a container set `CODEXBRIDGE_SETTINGS_BIND=container` and publish `127.0.0.1:17862:17862`. Model credentials are stored in `模型设置/models.json` inside the AI data folder with owner-only permissions on macOS and Linux. On first start the service imports existing settings from `private/models.json`. Saving a tested setting applies to subsequent requests without restarting the container.
 
-Configure chat in the DeepSeek Harness desktop app. The WXbridge settings page manages video transcription. Add a preset or custom provider, test it and enable it. Custom transcription providers use OpenAI-compatible audio transcriptions.
+Configure chat in the DeepSeek Harness desktop app. The OBbridge settings page manages video transcription. Add a preset or custom provider, test it and enable it. Custom transcription providers use OpenAI-compatible audio transcriptions.
 
 Video transcription starts with local Whisper. DeepSeek and OpenAI accept uploaded audio directly. Doubao Recording File Recognition 2.0 Standard needs a private TOS bucket. Configure the bucket inside the Doubao preset and grant the storage credential read, write and delete access to the `wxbridge-asr/` prefix. Configure a lifecycle rule for that prefix to clean up interrupted uploads. Keep the local worker running to use the Whisper preset.
 
@@ -159,7 +163,7 @@ Recommended entrypoints:
 /auto list
 /auto rename 1 晚间部署巡检
 /auto del 1
-/as 今天修复了 /pg search 日记召回太宽的问题 #WxBridge
+/as 今天修复了 /pg search 日记召回太宽的问题 #OBbridge
 /as 明天上午10点提醒我给王总回电话
 /as ok
 /as edit 把王总改成李总，时间改成明天上午11点
@@ -260,7 +264,7 @@ Personal assistant records for WeChat. `/as` is the natural-language entry for l
 Examples:
 
 ```text
-/as 今天修复了 /pg search 日记召回太宽的问题 #WxBridge
+/as 今天修复了 /pg search 日记召回太宽的问题 #OBbridge
 /as 明天上午10点提醒我给王总回电话
 /as ok
 /as 给王总回电话这件事已经完成了
@@ -300,11 +304,11 @@ Examples:
 
 OpenAI-compatible runtime adapter:
 
-- WxBridge can expose non-OpenAI providers through a local Responses adapter while Codex app-server still talks to a Responses-shaped endpoint.
+- OBbridge can expose non-OpenAI providers through a local Responses adapter while Codex app-server still talks to a Responses-shaped endpoint.
 - The adapter now handles `/responses/compact`, Chat Completions conversion, stream error mapping, CLIProxyAPI top-level stream error chunks, stream read failure framing, configured transient upstream retry, usage fallback including Gemini-family `usageMetadata`, provider/model thinking policy, CLIProxyAPI-style payload compatibility (`default`, `default-raw`/`defaultRaw`, `override`, `override-raw`/`overrideRaw`, `filter`, `root`, protocol/model matching), multimodal input capability flags, and model capability metadata.
 - DeepSeek, MiniMax, Qwen, OpenRouter, Kimi, Gemini, and iFlow are loaded as `providerKind: openai-compatible`; they differ by env vars and capability presets only, not separate provider plugin classes.
 - The model capability catalog follows the same direction as CLIProxyAPI: model quirks are represented as data (`thinking`, `payload`, tool support, multimodal support, token caps), while the executor stays generic.
-- Current built-in catalog covers the CLIProxyAPI model families used by Codex-style routing: Codex, DeepSeek, MiniMax, Qwen, iFlow, Kimi, OpenRouter, Gemini/AI Studio/Vertex, Claude, and Antigravity. `*_MODEL_CATALOG_PATH` can also point at a CLIProxyAPI `models.json`-shaped catalog object; WxBridge flattens it and merges model token/thinking metadata into runtime capabilities. Native auth/header systems from CLIProxyAPI are not copied into this adapter; use provider env vars or the custom `CODEX_COMPAT_*` profile for deployment-specific credentials.
+- Current built-in catalog covers the CLIProxyAPI model families used by Codex-style routing: Codex, DeepSeek, MiniMax, Qwen, iFlow, Kimi, OpenRouter, Gemini/AI Studio/Vertex, Claude, and Antigravity. `*_MODEL_CATALOG_PATH` can also point at a CLIProxyAPI `models.json`-shaped catalog object; OBbridge flattens it and merges model token/thinking metadata into runtime capabilities. Native auth/header systems from CLIProxyAPI are not copied into this adapter; use provider env vars or the custom `CODEX_COMPAT_*` profile for deployment-specific credentials.
 - Auth pools, proxy rotation, and custom provider header management remain deployment-layer concerns and are intentionally separate from the generic OpenAI-compatible adapter.
 
 Runtime provider examples:
